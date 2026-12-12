@@ -132,6 +132,62 @@ impl Scene {
         self.paint_operations.len()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn replace_video_surface(
+        &mut self,
+        previous: &std::sync::Arc<video_frame::macos::Frame>,
+        next: &std::sync::Arc<video_frame::macos::Frame>,
+    ) -> bool {
+        let mut changed = false;
+        let mut replace = |surface: &mut PaintSurface| {
+            if surface
+                .video_frame
+                .as_ref()
+                .is_some_and(|frame| std::sync::Arc::ptr_eq(frame, previous))
+            {
+                surface.image_buffer = next.image_buffer().clone();
+                surface.video_frame = Some(next.clone());
+                changed = true;
+            }
+        };
+        self.surfaces.iter_mut().for_each(&mut replace);
+        for operation in &mut self.paint_operations {
+            if let PaintOperation::Primitive(Primitive::Surface(surface)) = operation {
+                replace(surface);
+            }
+        }
+        changed
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn has_atlas_tile(&self, tile: AtlasTile) -> bool {
+        self.polychrome_sprites
+            .iter()
+            .any(|sprite| same_atlas_tile(sprite.tile, tile))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn replace_video_tile(&mut self, previous: AtlasTile, next: AtlasTile) {
+        let replace = |sprite: &mut PolychromeSprite| {
+            if same_atlas_tile(sprite.tile, previous) {
+                let offset = sprite.tile.bounds.origin - previous.bounds.origin;
+                sprite.tile = AtlasTile {
+                    bounds: Bounds {
+                        origin: next.bounds.origin + offset,
+                        size: sprite.tile.bounds.size,
+                    },
+                    ..next
+                };
+            }
+        };
+        self.polychrome_sprites.iter_mut().for_each(replace);
+        for operation in &mut self.paint_operations {
+            if let PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)) = operation {
+                replace(sprite);
+            }
+        }
+    }
+
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
@@ -391,6 +447,11 @@ impl Scene {
             native_views_iter: self.native_views.iter().peekable(),
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn same_atlas_tile(sprite: AtlasTile, tile: AtlasTile) -> bool {
+    sprite.texture_id == tile.texture_id && sprite.tile_id == tile.tile_id
 }
 
 /// Sorts small `(key, index)` pairs instead of the primitives themselves, then moves each
