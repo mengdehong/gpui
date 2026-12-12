@@ -1714,6 +1714,10 @@ pub trait PlatformTextSystem: Send + Sync {
     fn glyph_dilation_for_color(&self, _color: Hsla) -> u8 {
         0
     }
+
+    fn glyph_outline_coverage(&self, _subpixel: bool) -> Option<&'static [f32; 256]> {
+        None
+    }
 }
 
 #[expect(missing_docs)]
@@ -1886,6 +1890,7 @@ pub fn get_gamma_correction_ratios(gamma: f32) -> [f32; 4] {
 #[expect(missing_docs)]
 pub enum AtlasKey {
     Glyph(RenderGlyphParams),
+    OutlinedGlyph(crate::OutlinedGlyphParams),
     Svg(RenderSvgParams),
     Image(RenderImageParams),
 }
@@ -1898,6 +1903,13 @@ impl AtlasKey {
                 if params.is_emoji {
                     AtlasTextureKind::Polychrome
                 } else if params.subpixel_rendering {
+                    AtlasTextureKind::Subpixel
+                } else {
+                    AtlasTextureKind::Monochrome
+                }
+            }
+            AtlasKey::OutlinedGlyph(params) => {
+                if params.glyph.subpixel_rendering {
                     AtlasTextureKind::Subpixel
                 } else {
                     AtlasTextureKind::Monochrome
@@ -2043,7 +2055,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(tile) = self.tiles_by_key.remove(key) {
             self.backend.remove(tile);
-            if matches!(key, AtlasKey::Glyph(_)) {
+            if matches!(key, AtlasKey::Glyph(_) | AtlasKey::OutlinedGlyph(_)) {
                 self.glyphs_invalidated.mark();
             }
         }
@@ -2054,7 +2066,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         let mut removed_glyph = false;
         self.tiles_by_key.retain(|key, tile| {
             if predicate(key) {
-                removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                removed_glyph |= matches!(key, AtlasKey::Glyph(_) | AtlasKey::OutlinedGlyph(_));
                 backend.remove(*tile);
                 false
             } else {

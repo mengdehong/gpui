@@ -18,14 +18,14 @@ use crate::{
     MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
+    prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -864,6 +864,11 @@ pub struct Hitbox {
 }
 
 impl Hitbox {
+    /// Checks whether the mouse is over this hitbox, even after a keyboard event.
+    pub fn is_hovered_ignoring_last_input(&self, window: &Window) -> bool {
+        self.id.is_hovered_ignoring_last_input(window)
+    }
+
     /// Checks if the hitbox is currently hovered. Returns `false` during keyboard input modality
     /// so that keyboard navigation suppresses hover highlights. Except when handling
     /// `ScrollEvent`, this is typically what you want when determining whether to handle mouse
@@ -1533,6 +1538,7 @@ pub struct Window {
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
+    glyph_translation: TransformationMatrix,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
@@ -1564,6 +1570,7 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    frame_time: Instant,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
@@ -2768,6 +2775,7 @@ impl Window {
             text_system,
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
+            glyph_translation: TransformationMatrix::unit(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
@@ -2791,6 +2799,7 @@ impl Window {
             next_native_view_id: 0,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
+            frame_time: Instant::now(),
             dirty_views: FxHashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
@@ -4242,10 +4251,17 @@ impl Window {
         self.capslock
     }
 
+    /// The monotonic time captured when drawing the current frame began.
+    /// Use this to sample animations at a common instant across paint callbacks.
+    pub fn frame_time(&self) -> Instant {
+        self.frame_time
+    }
+
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        self.frame_time = Instant::now();
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -4292,6 +4308,7 @@ impl Window {
                 let scale_factor = self.scale_factor;
                 self.sprite_atlas.remove_where(&mut |key| match key {
                     AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
+                    AtlasKey::OutlinedGlyph(params) => params.glyph.scale_factor != scale_factor,
                     AtlasKey::Svg(_) => true,
                     AtlasKey::Image(_) => false,
                 });
@@ -5742,6 +5759,53 @@ impl Window {
         });
     }
 
+    /// Adds a logical-pixel offset to glyph fills, outlines, and emoji painted by `f`.
+    /// The offset moves the glyph sprites after rasterization, so callers can keep glyph origins
+    /// fixed for caching. The content mask remains in window coordinates.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_glyph_translation<R>(
+        &mut self,
+        translation: Point<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let previous_translation = self.glyph_translation;
+        self.glyph_translation =
+            previous_translation.translate(translation.scale(self.scale_factor()));
+        let result = f(self);
+        self.glyph_translation = previous_translation;
+        result
+    }
+
+    /// Paints with `f` and appends the clipped bounds of the resulting sprites in logical pixels.
+    pub fn with_sprite_bounds(
+        &mut self,
+        output: &mut Vec<Bounds<Pixels>>,
+        f: impl FnOnce(&mut Self),
+    ) {
+        use crate::{Primitive, scene::PaintOperation};
+
+        let first = self.next_frame.scene.paint_operations.len();
+        f(self);
+
+        let scale = self.scale_factor();
+        for operation in &self.next_frame.scene.paint_operations[first..] {
+            let PaintOperation::Primitive(primitive) = operation else {
+                continue;
+            };
+            let visible = match primitive {
+                Primitive::MonochromeSprite(sprite) => sprite.color.a > 0.,
+                Primitive::SubpixelSprite(sprite) => sprite.color.a > 0.,
+                Primitive::PolychromeSprite(sprite) => sprite.opacity > 0.,
+                _ => false,
+            };
+            if visible {
+                output.push(primitive.clipped_bounds().map(|value| px(value.0 / scale)));
+            }
+        }
+    }
+
     /// Paints a monochrome (non-emoji) glyph into the scene for the next frame at the current z-index.
     ///
     /// The y component of the origin is the baseline of the glyph.
@@ -5764,17 +5828,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
-        let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
-                / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
-                / SUBPIXEL_VARIANTS_Y as f32,
-        );
-        let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
-        );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
+        let (integer_origin, subpixel_variant) = crate::quantized_glyph_origin(glyph_origin);
         let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
@@ -5796,31 +5850,116 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
-
-            if subpixel_rendering {
-                self.next_frame.scene.insert_primitive(SubpixelSprite {
-                    order: 0,
-                    pad: 0,
-                    bounds,
-                    content_mask,
-                    color: color.opacity(element_opacity),
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
-            } else {
-                self.next_frame.scene.insert_primitive(MonochromeSprite {
-                    order: 0,
-                    animation: SpriteAnimationId::NONE,
-                    bounds,
-                    content_mask,
-                    color: color.opacity(element_opacity),
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
-            }
+            self.paint_glyph_tile(
+                bounds,
+                tile,
+                color.opacity(element_opacity),
+                subpixel_rendering,
+            );
         }
         Ok(())
+    }
+
+    #[expect(missing_docs)]
+    pub fn paint_glyph_outline(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        width: Pixels,
+        fill_color: Hsla,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let opacity =
+            (255. * fill_color.a.clamp(0., 1.) * self.element_opacity().clamp(0., 1.)).round() as u8;
+        if opacity == 0 || width <= px(0.) {
+            return Ok(());
+        }
+
+        let scale_factor = self.scale_factor();
+        let (integer_origin, subpixel_variant) =
+            crate::quantized_glyph_origin(origin.scale(scale_factor));
+        let color = crate::black();
+        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+        let text_system = self.text_system();
+        let glyph = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            scale_factor,
+            is_emoji: false,
+            subpixel_rendering,
+            dilation: text_system.glyph_dilation_for_color(color),
+        };
+        let fill_dilation = if opacity == u8::MAX {
+            glyph.dilation
+        } else {
+            text_system.glyph_dilation_for_color(fill_color)
+        };
+        let params = crate::OutlinedGlyphParams::new(
+            glyph,
+            origin,
+            integer_origin,
+            width,
+            opacity,
+            fill_dilation,
+        )?;
+        let cached_origin = text_system.outlined_glyph_origin(&params);
+        if cached_origin == Some(None) {
+            return Ok(());
+        }
+        let Some(tile) = self
+            .sprite_atlas
+            .get_or_insert_with(crate::AtlasKey::OutlinedGlyph(params.clone()), &mut || {
+                text_system.outlined_glyph_tile(&params)
+            })?
+        else {
+            return Ok(());
+        };
+        let raster_origin = cached_origin
+            .or_else(|| text_system.outlined_glyph_origin(&params))
+            .flatten()
+            .expect("outlined glyph tile has a raster origin");
+        let bounds = Bounds::new(
+            integer_origin + raster_origin.map(Into::into),
+            tile.bounds.size.map(Into::into),
+        );
+        self.paint_glyph_tile(bounds, tile, color, subpixel_rendering);
+        Ok(())
+    }
+
+    fn paint_glyph_tile(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        tile: AtlasTile,
+        color: Hsla,
+        subpixel_rendering: bool,
+    ) {
+        let content_mask = self.snapped_content_mask();
+        if subpixel_rendering {
+            self.next_frame.scene.insert_primitive(SubpixelSprite {
+                order: 0,
+                pad: 0,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation: self.glyph_translation,
+            });
+        } else {
+            self.next_frame.scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation: self.glyph_translation,
+            });
+        }
     }
 
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
@@ -5879,8 +6018,11 @@ impl Window {
             self.glyph_cache
                 .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
         if let Some(tile) = tile {
+            let [x, y] = self.glyph_translation.translation;
             let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
+                origin: integer_origin
+                    + raster_bounds.origin.map(Into::into)
+                    + point(ScaledPixels(x), ScaledPixels(y)),
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.snapped_content_mask();

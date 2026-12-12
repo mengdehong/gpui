@@ -1,3 +1,4 @@
+use crate::wgpu_renderer::RenderingParameters;
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
@@ -268,6 +269,10 @@ impl PlatformTextSystem for CosmicTextSystem {
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
         self.0.write().rasterize_glyph(params, raster_bounds)
+    }
+
+    fn glyph_outline_coverage(&self, subpixel: bool) -> Option<&'static [f32; 256]> {
+        Some(RenderingParameters::outline_coverage(subpixel))
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
@@ -739,6 +744,7 @@ impl CosmicTextSystemState {
             &attrs_list,
             cosmic_text::Shaping::Advanced,
             4,
+            cosmic_text::Direction::Auto,
         );
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(

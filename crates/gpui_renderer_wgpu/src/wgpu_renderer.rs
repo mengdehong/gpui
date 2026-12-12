@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -1185,7 +1185,7 @@ impl WgpuRendererCore {
     ) -> Self {
         let device = Arc::clone(&context.device);
         let queue = Arc::clone(&context.queue);
-        let rendering_params = RenderingParameters::new();
+        let rendering_params = RenderingParameters::shared();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
@@ -2824,7 +2824,8 @@ fn create_surface(
     }
 }
 
-struct RenderingParameters {
+#[derive(Clone, Copy)]
+pub(crate) struct RenderingParameters {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
     subpixel_enhanced_contrast: f32,
@@ -2858,6 +2859,32 @@ impl RenderingParameters {
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
         }
+    }
+
+    fn shared() -> Self {
+        static SETTINGS: OnceLock<RenderingParameters> = OnceLock::new();
+        *SETTINGS.get_or_init(Self::new)
+    }
+
+    pub(crate) fn outline_coverage(subpixel: bool) -> &'static [f32; 256] {
+        static GRAYSCALE: OnceLock<[f32; 256]> = OnceLock::new();
+        static SUBPIXEL: OnceLock<[f32; 256]> = OnceLock::new();
+        let table = if subpixel { &SUBPIXEL } else { &GRAYSCALE };
+        table.get_or_init(|| {
+            let settings = Self::shared();
+            let contrast = if subpixel {
+                settings.subpixel_enhanced_contrast
+            } else {
+                settings.grayscale_enhanced_contrast
+            };
+            let [_, gamma_linear, _, gamma_constant] = settings.gamma_ratios;
+            std::array::from_fn(|value| {
+                let alpha = value as f32 / 255.;
+                let contrasted = alpha * (contrast + 1.) / (alpha * contrast + 1.);
+                let correction = gamma_linear * contrasted + gamma_constant;
+                (contrasted + contrasted * (1. - contrasted) * correction).clamp(0., 1.)
+            })
+        })
     }
 }
 
