@@ -21,7 +21,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use thiserror::Error;
@@ -221,11 +221,14 @@ pub fn img(source: impl Into<ImageSource>) -> Img {
 impl Img {
     /// A list of all format extensions currently supported by this img element
     pub fn extensions() -> &'static [&'static str] {
-        // This is the list in [image::ImageFormat::from_extension] + `svg`
-        &[
-            "avif", "jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "tga", "dds", "bmp", "ico",
-            "hdr", "exr", "pbm", "pam", "ppm", "pgm", "ff", "farbfeld", "qoi", "svg",
-        ]
+        static EXTENSIONS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+            ImageFormat::all()
+                .filter(ImageFormat::reading_enabled)
+                .flat_map(|format| format.extensions_str().iter().copied())
+                .chain(std::iter::once("svg"))
+                .collect()
+        });
+        &EXTENSIONS
     }
 
     /// Sets the image cache for the current node.
