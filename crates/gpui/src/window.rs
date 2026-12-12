@@ -2437,6 +2437,20 @@ impl Window {
             }
         }));
         invalidator.set_platform_waker(platform_window.frame_waker());
+        platform_window.on_fullscreen_transition_completed(Rc::new({
+            let cx = cx.to_async();
+            move || {
+                handle
+                    .update(&mut cx.clone(), |_, window, _| window.refresh())
+                    .with_context(|| {
+                        format!(
+                            "handling fullscreen transition for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err();
+            }
+        }));
         platform_window.on_visual_viewport_changed(Box::new({
             let mut cx = cx.to_async();
             move || {
@@ -3591,6 +3605,11 @@ impl Window {
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()
+    }
+
+    #[expect(missing_docs)]
+    pub fn is_fullscreen_transitioning(&self) -> bool {
+        self.platform_window.is_fullscreen_transitioning()
     }
 
     /// Returns whether the window is currently in simple (borderless) fullscreen,

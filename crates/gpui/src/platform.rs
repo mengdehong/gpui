@@ -1351,6 +1351,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
+    fn is_fullscreen_transitioning(&self) -> bool {
+        false
+    }
+    fn on_fullscreen_transition_completed(&self, _callback: Rc<dyn Fn()>) {}
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {
         serde_json::Value::Null

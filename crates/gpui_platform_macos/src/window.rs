@@ -435,6 +435,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             window_will_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(windowDidEnterFullScreen:),
+            window_did_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
             sel!(windowDidFailToEnterFullScreen:),
             window_did_fail_to_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -651,6 +655,11 @@ enum FrameSource {
     DisplayLink(Option<WindowFrameSource>),
 }
 
+enum FullscreenTransition {
+    Entering,
+    Exiting,
+}
+
 struct MacWindowState {
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
@@ -697,7 +706,8 @@ struct MacWindowState {
     // windows draw their own titlebar and move the window via `start_window_move`.
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
-    is_exiting_fullscreen: bool,
+    fullscreen_transition: Option<FullscreenTransition>,
+    fullscreen_transition_completed_callback: Option<Rc<dyn Fn()>>,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -719,7 +729,12 @@ impl MacWindowState {
         }
 
         if let Some(traffic_light_position) = self.traffic_light_position {
-            if self.is_fullscreen() && !self.is_exiting_fullscreen {
+            if self.is_fullscreen()
+                && !matches!(
+                    self.fullscreen_transition,
+                    Some(FullscreenTransition::Exiting)
+                )
+            {
                 self.restore_traffic_light();
                 return;
             }
@@ -937,6 +952,16 @@ impl MacWindowState {
         self.native_window()
             .styleMask()
             .contains(NSWindowStyleMask::FullScreen)
+    }
+
+    fn complete_fullscreen_transition(&mut self) {
+        if self.fullscreen_transition.take().is_some()
+            && let Some(callback) = self.fullscreen_transition_completed_callback.clone()
+        {
+            self.foreground_executor
+                .spawn(async move { callback() })
+                .detach();
+        }
     }
 
     fn toggle_simple_fullscreen(&mut self) -> Option<SimpleFullscreenPlan> {
@@ -1219,7 +1244,8 @@ impl MacWindow {
                     first_mouse: false,
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
-                    is_exiting_fullscreen: false,
+                    fullscreen_transition: None,
+                    fullscreen_transition_completed_callback: None,
                     simple_fullscreen_state: None,
                     move_tab_to_new_window_callback: None,
                     merge_all_windows_callback: None,
@@ -2167,6 +2193,14 @@ impl PlatformWindow for MacWindow {
                 .styleMask()
                 .contains(NSWindowStyleMask::FullScreen)
         }
+    }
+
+    fn is_fullscreen_transitioning(&self) -> bool {
+        self.0.lock().fullscreen_transition.is_some()
+    }
+
+    fn on_fullscreen_transition_completed(&self, callback: Rc<dyn Fn()>) {
+        self.0.lock().fullscreen_transition_completed_callback = Some(callback);
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -3448,15 +3482,21 @@ extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut Any
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.fullscreen_restore_bounds = lock.bounds();
-    lock.is_exiting_fullscreen = false;
+    lock.fullscreen_transition = Some(FullscreenTransition::Entering);
     lock.pre_fullscreen_traffic_light_frames = lock.traffic_light_frames;
     lock.restore_traffic_light();
     lock.apply_fullscreen_titlebar_opacity();
 }
 
+extern "C" fn window_did_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    window_state.lock().complete_fullscreen_transition();
+}
+
 extern "C" fn window_did_fail_to_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
+    lock.complete_fullscreen_transition();
     lock.restore_windowed_titlebar_transparency();
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
     lock.move_traffic_light();
@@ -3465,7 +3505,7 @@ extern "C" fn window_did_fail_to_enter_fullscreen(this: &AnyObject, _: Sel, _: *
 extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.is_exiting_fullscreen = true;
+    lock.fullscreen_transition = Some(FullscreenTransition::Exiting);
     lock.restore_windowed_titlebar_transparency();
     lock.move_traffic_light();
 }
@@ -3473,7 +3513,7 @@ extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyO
 extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.is_exiting_fullscreen = false;
+    lock.complete_fullscreen_transition();
     if lock.is_fullscreen() {
         lock.apply_fullscreen_titlebar_opacity();
     }
@@ -3485,7 +3525,7 @@ extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyOb
     // WINDOW_STATE_IVAR with an Rc<Mutex<MacWindowState>> during window creation.
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.is_exiting_fullscreen = false;
+    lock.complete_fullscreen_transition();
     // Moving the buttons during the transition captures their fullscreen frames.
     // Keep using the native windowed frames when restoring them on the next entry.
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
