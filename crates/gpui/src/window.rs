@@ -29,7 +29,8 @@ use crate::{
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
-use crate::interactive::TouchEvent;
+use crate::interactive::{ScrollDelta, ScrollEvent, TouchEvent};
+use crate::scroll_acceleration::WheelAcceleration;
 use crate::{ActivityGuard, RenderScope};
 use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
@@ -1589,6 +1590,7 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    wheel_acceleration: WheelAcceleration,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2805,6 +2807,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            wheel_acceleration: WheelAcceleration::default(),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -6653,6 +6656,12 @@ impl Window {
             .unwrap_or_else(|| action.name().to_string())
     }
 
+    pub(crate) fn content_scroll_delta(&self, event: &ScrollEvent) -> ScrollDelta {
+        event.vertical_wheel_lines().map_or(event.delta, |lines| {
+            ScrollDelta::Lines(point(0., lines * self.wheel_acceleration.multiplier()))
+        })
+    }
+
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -6687,6 +6696,7 @@ impl Window {
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
+                self.wheel_acceleration = WheelAcceleration::default();
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
@@ -6700,6 +6710,7 @@ impl Window {
                 PlatformInput::MousePressure(mouse_pressure)
             }
             PlatformInput::MouseExited(mouse_exited) => {
+                self.wheel_acceleration = WheelAcceleration::default();
                 self.modifiers = mouse_exited.modifiers;
                 PlatformInput::MouseExited(mouse_exited)
             }
@@ -6709,6 +6720,10 @@ impl Window {
                 PlatformInput::ModifiersChanged(modifiers_changed)
             }
             PlatformInput::Scroll(scroll_wheel) => {
+                self.wheel_acceleration.observe(
+                    cx.background_executor().now(),
+                    scroll_wheel.vertical_wheel_lines(),
+                );
                 self.mouse_position = scroll_wheel.position;
                 self.modifiers = scroll_wheel.modifiers;
                 PlatformInput::Scroll(scroll_wheel)
@@ -6770,7 +6785,10 @@ impl Window {
                     PlatformInput::FileDrop(FileDropEvent::Ended)
                 }
             },
-            PlatformInput::Touch(touch) => PlatformInput::Touch(touch),
+            PlatformInput::Touch(touch) => {
+                self.wheel_acceleration = WheelAcceleration::default();
+                PlatformInput::Touch(touch)
+            }
             PlatformInput::LongPress(long_press) => {
                 self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
                     long_press.start_position

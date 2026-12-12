@@ -575,6 +575,23 @@ impl InputEvent for ScrollEvent {
 }
 impl MouseEvent for ScrollEvent {}
 
+impl ScrollEvent {
+    pub(crate) fn vertical_wheel_lines(&self) -> Option<f32> {
+        if self.source != ScrollSource::Wheel
+            || self.touch_phase != TouchPhase::Moved
+            || self.modifiers.modified()
+        {
+            return None;
+        }
+        match self.delta {
+            ScrollDelta::Lines(delta) if delta.x == 0. && delta.y.is_finite() && delta.y != 0. => {
+                Some(delta.y)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Deref for ScrollEvent {
     type Target = Modifiers;
 

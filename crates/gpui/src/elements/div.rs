@@ -3465,7 +3465,7 @@ impl Interactivity {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
                     let mut delta = if overflow.y == Overflow::Scroll {
-                        event.delta
+                        window.content_scroll_delta(event)
                     } else {
                         event.delta
                     }
