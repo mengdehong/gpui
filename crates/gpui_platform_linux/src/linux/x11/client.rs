@@ -942,7 +942,8 @@ impl X11Client {
                     } else {
                         if let Some(atom) = [arg2, arg3, arg4]
                             .into_iter()
-                            .find(|atom| xdnd_is_atom_supported(*atom, &state.atoms))
+                            .filter(|atom| xdnd_is_atom_supported(*atom, &state.atoms))
+                            .min_by_key(|atom| *atom != state.atoms.TextUriList)
                         {
                             state.xdnd_state.drag_type = atom;
                         }
@@ -1850,8 +1851,8 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         state
             .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
+            .set_item(
+                &item,
                 clipboard::ClipboardKind::Clipboard,
                 clipboard::WaitConfig::None,
             )
@@ -2407,11 +2408,10 @@ fn xdnd_get_supported_atom(
     .log_with_level(Level::Warn)
         && let Some(atoms) = reply.value32()
     {
-        for atom in atoms {
-            if xdnd_is_atom_supported(atom, supported_atoms) {
-                return atom;
-            }
-        }
+        return atoms
+            .filter(|atom| xdnd_is_atom_supported(*atom, supported_atoms))
+            .min_by_key(|atom| *atom != supported_atoms.TextUriList)
+            .unwrap_or(0);
     }
     0
 }

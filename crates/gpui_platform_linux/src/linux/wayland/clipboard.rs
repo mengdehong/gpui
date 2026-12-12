@@ -1,11 +1,10 @@
 use std::{
-    fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{FileDescriptor, Pipe};
 use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
@@ -174,9 +173,34 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    pub fn clipboard_mime_types(&self) -> impl Iterator<Item = &'static str> {
+        let contents = self.contents.as_ref();
+        let has_text = contents.is_some_and(|item| {
+            item.entries()
+                .iter()
+                .any(|entry| matches!(entry, ClipboardEntry::String(_)))
+        });
+        let images = ImageFormat::iter()
+            .map(ImageFormat::mime_type)
+            .filter(move |mime_type| {
+                contents.is_some_and(|item| image_bytes(item, mime_type).is_some())
+            });
+        TEXT_MIME_TYPES
+            .into_iter()
+            .filter(move |_| has_text)
+            .chain(images)
+    }
+
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        let Some(contents) = self.contents.as_ref() else {
+            return;
+        };
+        if TEXT_MIME_TYPES.contains(&mime_type.as_str()) || mime_type == self.self_mime {
+            if let Some(text) = contents.text() {
+                self.send_bytes(fd, text.into_bytes());
+            }
+        } else if let Some(bytes) = image_bytes(contents, &mime_type) {
+            self.send_bytes(fd, bytes.to_vec());
         }
     }
 
@@ -227,11 +251,16 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        let mut file = FileDescriptor::new(fd);
+        if let Err(error) = file.set_non_blocking(true) {
+            log::error!("error setting clipboard pipe to non-blocking: {error}");
+            return;
+        }
         let mut written = 0;
         self.loop_handle
             .insert_source(
                 calloop::generic::Generic::new(
-                    File::from(fd),
+                    file,
                     calloop::Interest::WRITE,
                     calloop::Mode::Level,
                 ),
@@ -254,4 +283,13 @@ impl Clipboard {
             )
             .unwrap();
     }
+}
+
+fn image_bytes<'a>(contents: &'a ClipboardItem, mime_type: &str) -> Option<&'a [u8]> {
+    contents.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::Image(image) if image.format.mime_type() == mime_type => {
+            Some(image.bytes.as_slice())
+        }
+        _ => None,
+    })
 }
