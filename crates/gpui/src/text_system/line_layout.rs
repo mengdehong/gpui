@@ -17,7 +17,7 @@ use std::{
 use super::LineWrapper;
 
 /// A laid out and styled line of text
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct LineLayout {
     /// The font size for this line
     pub font_size: Pixels,
@@ -793,6 +793,56 @@ impl LineLayoutCache {
     #[cfg(test)]
     pub(crate) fn last_frame_wrapped_line_count(&self) -> usize {
         self.state.borrow().previous_frame.used_wrapped_lines.len()
+    }
+
+    pub(super) fn layout_line_with_inline_widths(
+        &self,
+        text: &SharedString,
+        font_size: Pixels,
+        runs: &[FontRun],
+        wrap_width: Option<Pixels>,
+        max_lines: Option<usize>,
+        inline_widths: &[(usize, Pixels)],
+        line_start: usize,
+    ) -> Arc<WrappedLineLayout> {
+        let mut line = self
+            .layout_line(text, font_size, runs, None)
+            .as_ref()
+            .clone();
+        let mut shift = px(0.);
+        let advances: Vec<_> = inline_widths
+            .iter()
+            .map(|&(index, width)| {
+                let index = index - line_start;
+                let end = index + '\u{fffc}'.len_utf8();
+                (
+                    index,
+                    line.x_for_index(end) - line.x_for_index(index),
+                    width,
+                )
+            })
+            .collect();
+        for glyph in line.runs.iter_mut().flat_map(|run| run.glyphs.glyphs.iter_mut()) {
+            glyph.position.x += shift;
+            if let Ok(index) = advances.binary_search_by_key(&glyph.index, |(index, _, _)| *index) {
+                let (_, actual, desired) = advances[index];
+                shift += desired - actual;
+            }
+        }
+        line.width += shift;
+        let wrap_boundaries = wrap_width.map_or_else(SmallVec::new, |width| {
+            line.compute_wrap_boundaries(
+                text,
+                width,
+                max_lines,
+                &mut self.wrap_scratch.borrow_mut(),
+            )
+        });
+        Arc::new(WrappedLineLayout {
+            unwrapped_layout: Arc::new(line),
+            wrap_boundaries,
+            wrap_width,
+        })
     }
 
     pub fn layout_wrapped_line<Text>(
