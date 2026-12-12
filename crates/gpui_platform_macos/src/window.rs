@@ -1043,6 +1043,16 @@ pub(crate) struct MacWindow(
 );
 
 impl MacWindow {
+    fn draw_scene(&self, scene: &gpui::Scene) {
+        let mut this = self.0.lock();
+        let native_view_layout = native_views::plan_layout(&this, scene);
+        native_views::update_background(&mut this, scene);
+        native_views::scene_drawn(&mut this, scene);
+        this.renderer.draw(scene);
+        drop(this);
+        native_views::apply_layout(&self.0, native_view_layout);
+    }
+
     pub fn open(
         handle: AnyWindowHandle,
         WindowParams {
@@ -2310,13 +2320,14 @@ impl PlatformWindow for MacWindow {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
         }
-        let mut this = self.0.lock();
-        let native_view_layout = native_views::plan_layout(&this, scene);
-        native_views::update_background(&mut this, scene);
-        native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
-        drop(this);
-        native_views::apply_layout(&self.0, native_view_layout);
+        self.draw_scene(scene);
+    }
+
+    fn draw_video_frame(&self, scene: &gpui::Scene) {
+        if let Some(view_link) = &self.2 {
+            view_link.did_present_video_frame();
+        }
+        self.draw_scene(scene);
     }
 
     unsafe fn attach_native_view(

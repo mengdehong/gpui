@@ -162,6 +162,12 @@ pub struct DisplayLinkDebugState {
     pub woken: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FramePresentation {
+    Scene,
+    Video,
+}
+
 #[derive(Default)]
 struct FrameDemand {
     /// Whether the owner currently permits display-link ticks (e.g. visible and
@@ -170,13 +176,13 @@ struct FrameDemand {
     /// Whether GPUI asked for a frame since the current tick began.
     woken: Cell<bool>,
     /// Whether GPUI has presented since the previous tick began.
-    presented: Cell<bool>,
+    presented: Cell<Option<FramePresentation>>,
 }
 
 impl FrameDemand {
     fn stop(&self) {
         self.active.set(false);
-        self.presented.set(false);
+        self.presented.set(None);
     }
 
     fn wake(&self) -> bool {
@@ -185,16 +191,16 @@ impl FrameDemand {
     }
 
     fn can_draw_early(&self) -> bool {
-        self.active.get() && !self.presented.get()
+        self.active.get() && self.presented.get().is_none()
     }
 
     fn begin_frame(&self) {
         self.woken.set(false);
-        self.presented.set(false);
+        self.presented.set(None);
     }
 
     fn should_pause_after_frame(&self) -> bool {
-        !self.presented.get() && !self.woken.get()
+        self.presented.get() != Some(FramePresentation::Scene) && !self.woken.get()
     }
 }
 
@@ -256,7 +262,11 @@ impl DisplayLinkFrames {
     }
 
     pub fn did_present(&self) {
-        self.demand.presented.set(true);
+        self.demand.presented.set(Some(FramePresentation::Scene));
+    }
+
+    pub fn did_present_video_frame(&self) {
+        self.demand.presented.set(Some(FramePresentation::Video));
     }
 
     /// Whether an input-triggered draw can present immediately without
@@ -298,7 +308,7 @@ mod tests {
         let demand = FrameDemand::default();
 
         demand.begin_frame();
-        demand.presented.set(true);
+        demand.presented.set(Some(FramePresentation::Scene));
         assert!(
             !demand.should_pause_after_frame(),
             "a frame that presented keeps the link running"
@@ -318,7 +328,7 @@ mod tests {
             "a wake before the tick was served by it"
         );
 
-        demand.presented.set(true);
+        demand.presented.set(Some(FramePresentation::Scene));
         demand.begin_frame();
         assert!(
             demand.should_pause_after_frame(),
@@ -330,6 +340,24 @@ mod tests {
             demand.should_pause_after_frame(),
             "an idle tick pauses the link"
         );
+    }
+
+    #[test]
+    fn video_presentation_pauses_without_losing_wakes_or_allowing_early_draws() {
+        let demand = FrameDemand::default();
+        demand.active.set(true);
+        demand.begin_frame();
+        demand.presented.set(Some(FramePresentation::Video));
+
+        assert!(demand.should_pause_after_frame());
+        assert!(!demand.can_draw_early());
+
+        assert!(demand.wake());
+        assert!(!demand.should_pause_after_frame());
+        assert!(!demand.can_draw_early());
+
+        demand.begin_frame();
+        assert!(demand.can_draw_early());
     }
 
     #[test]
@@ -346,7 +374,7 @@ mod tests {
             "idle active window draws the first keypress immediately"
         );
 
-        demand.presented.set(true);
+        demand.presented.set(Some(FramePresentation::Scene));
         assert!(
             !demand.can_draw_early(),
             "a second keypress before vsync waits for the display-link tick"
@@ -358,7 +386,7 @@ mod tests {
             "the next vsync tick re-allows an early draw once idle"
         );
 
-        demand.presented.set(true);
+        demand.presented.set(Some(FramePresentation::Scene));
         demand.stop();
         assert!(!demand.can_draw_early());
         demand.active.set(true);
