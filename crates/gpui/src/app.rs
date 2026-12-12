@@ -37,6 +37,7 @@ use gpui_util::{
 #[cfg(any(test, feature = "test-support"))]
 pub use headless_app_context::*;
 use http_client::{HttpClient, Url};
+pub use render_scope::RenderScope;
 use smallvec::SmallVec;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_app::*;
@@ -73,6 +74,7 @@ mod context;
 mod entity_map;
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
+mod render_scope;
 #[cfg(any(test, feature = "test-support"))]
 mod test_app;
 #[cfg(any(test, feature = "test-support"))]
@@ -1026,6 +1028,7 @@ pub struct App {
     // callbacks are marked cancelled at this point as this will also shutdown
     // the tokio runtime. As any task attempting to spawn a blocking tokio task,
     // might panic.
+    pub(crate) render_scope: RenderScope,
     pub(crate) globals_by_type: TypeIdHashMap<Box<dyn Any>>,
 
     // assets
@@ -1128,6 +1131,7 @@ impl App {
                 loading_assets: Default::default(),
                 asset_source,
                 http_client,
+                render_scope: RenderScope::default(),
                 globals_by_type: Default::default(),
                 entities,
                 new_entity_observers: SubscriberSet::new(),
@@ -2800,17 +2804,17 @@ impl App {
     /// Access the global of the given type. Panics if a global for that type has not been assigned.
     #[track_caller]
     pub fn global<G: Global>(&self) -> &G {
-        self.globals_by_type
-            .get(&TypeId::of::<G>())
-            .map(|any_state| any_state.downcast_ref::<G>().unwrap())
+        self.try_global::<G>()
             .unwrap_or_else(|| panic!("no state of type {} exists", type_name::<G>()))
     }
 
     /// Access the global of the given type if a value has been assigned.
     pub fn try_global<G: Global>(&self) -> Option<&G> {
-        self.globals_by_type
-            .get(&TypeId::of::<G>())
-            .map(|any_state| any_state.downcast_ref::<G>().unwrap())
+        self.render_scope.get().or_else(|| {
+            self.globals_by_type
+                .get(&TypeId::of::<G>())
+                .and_then(|state| state.downcast_ref())
+        })
     }
 
     /// Access the global of the given type mutably. Panics if a global for that type has not been assigned.
