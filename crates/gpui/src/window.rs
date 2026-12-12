@@ -6571,13 +6571,16 @@ impl Window {
     }
 
     fn reset_cursor_style(&self, cx: &mut App) {
-        // Set the cursor only if we're the active window.
-        if self.is_window_hovered() {
-            // A drag can start before the next paint records its cursor in the frame.
-            let style = cx
-                .active_drag_cursor_style()
-                .or_else(|| self.rendered_frame.cursor_style(self))
-                .unwrap_or(CursorStyle::Arrow);
+        let hovered = self.is_window_hovered();
+        if !hovered && !cfg!(target_os = "macos") {
+            return;
+        }
+
+        let style = cx
+            .active_drag_cursor_style()
+            .or_else(|| self.rendered_frame.cursor_style(self))
+            .unwrap_or(CursorStyle::Arrow);
+        if !self.platform_window.set_cursor_style(style) && hovered {
             cx.platform.set_cursor_style(style);
         }
     }

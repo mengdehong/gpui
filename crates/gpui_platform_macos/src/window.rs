@@ -41,8 +41,8 @@ use objc2::{
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
-    NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
+    NSButton, NSColor, NSCursor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
+    NSDraggingImageComponentIconKey, NSDraggingItem, NSEvent, NSEventModifierFlags, NSEventType,
     NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
@@ -401,15 +401,9 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
             return;
         };
 
-        let window_state = get_window_state(&*active_window);
-        let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
-            window_state.cursor_style = style;
-            let _: () = msg_send![
-                window_state.native_window,
-                invalidateCursorRectsForView: window_state.native_view.as_ptr()
-            ];
-        }
+        get_window_state(&*active_window)
+            .lock()
+            .update_cursor_style(style);
     }
 }
 
@@ -839,6 +833,14 @@ impl MacWindowState {
         // SAFETY: `MacWindow::open` initializes this pointer with an `NSWindow` or `NSPanel` instance.
         // Both types can be borrowed as `NSWindow`.
         unsafe { &*self.native_window.cast::<NSWindow>() }
+    }
+
+    fn update_cursor_style(&mut self, style: CursorStyle) {
+        if self.cursor_style != style {
+            self.cursor_style = style;
+            let view = unsafe { self.native_view.cast::<NSView>().as_ref() };
+            self.native_window().invalidateCursorRectsForView(view);
+        }
     }
 
     fn traffic_light_buttons(&self) -> Option<TrafficLightButtons> {
@@ -1929,6 +1931,27 @@ impl PlatformWindow for MacWindow {
     // is_hovered is unused on macOS. See Window::is_window_hovered.
     fn is_hovered(&self) -> bool {
         false
+    }
+
+    fn set_cursor_style(&self, style: CursorStyle) -> bool {
+        let mut state = self.0.lock();
+        let native = state.native_window();
+        let point = NSEvent::mouseLocation();
+        let frame = native.frame();
+        if native.isVisible()
+            && (frame.min().x..frame.max().x).contains(&point.x)
+            && (frame.min().y..frame.max().y).contains(&point.y)
+            && NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, self.1)
+                == native.windowNumber()
+        {
+            let inactive = !native.isKeyWindow();
+            state.update_cursor_style(style);
+            if inactive && !native_views::native_view_sets_cursor(&state) {
+                let cursor = unsafe { &*native_cursor(style).cast::<NSCursor>() };
+                cursor.set();
+            }
+        }
+        true
     }
 
     fn set_title(&mut self, title: &str) {
