@@ -1841,6 +1841,8 @@ mod tests {
             bounds,
             content_mask: ContentMask { bounds },
             image_buffer: image_buffer.clone(),
+            #[cfg(target_os = "macos")]
+            video_frame: None,
         });
         drop(image_buffer);
         scene.finish();

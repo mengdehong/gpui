@@ -6129,6 +6129,11 @@ impl Window {
         Ok(())
     }
 
+    #[allow(missing_docs)]
+    pub fn video_target(&self) -> Option<video_frame::Target> {
+        self.sprite_atlas.video_target()
+    }
+
     /// Paint an image into the scene for the next frame at the current z-index.
     /// This method will panic if the frame_index is not valid
     ///
@@ -6156,6 +6161,27 @@ impl Window {
             return Ok(());
         }
 
+        #[cfg(target_os = "macos")]
+        if let Some(video_frame::SharedFrame::CoreVideo(frame)) = data.video_frame() {
+            if !matches!(self.video_target(), Some(video_frame::Target::CoreVideo)) {
+                frame.reject_import(|| "CoreVideo video output is unavailable".into());
+                return Ok(());
+            }
+            let mut content_mask = self.snapped_content_mask();
+            content_mask.bounds = content_mask
+                .bounds
+                .intersect(&self.snap_bounds(visible_bounds));
+            let bounds = self.snap_bounds(image_bounds);
+            self.next_frame.scene.insert_primitive(crate::PaintSurface {
+                order: 0,
+                bounds,
+                content_mask,
+                image_buffer: frame.image_buffer().clone(),
+                video_frame: Some(frame.clone()),
+            });
+            return Ok(());
+        }
+
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -6165,9 +6191,9 @@ impl Window {
             .saturating_mul(frame_size.height.0.max(0) as usize)
             .saturating_mul(4);
 
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
+        let key = AtlasKey::from(params);
+        let raster_tile = |key| {
+            self.sprite_atlas.get_or_insert_with(key, &mut || {
                 Ok(Some((
                     frame_size,
                     Cow::Borrowed(
@@ -6175,8 +6201,23 @@ impl Window {
                             .expect("It's the caller's job to pass a valid frame index"),
                     ),
                 )))
-            })?
-            .expect("Callback above only returns Some");
+            })
+        };
+        let tile = if let Some(frame) = data.video_frame() {
+            match self
+                .sprite_atlas
+                .get_or_insert_video_frame(key, frame.clone())
+            {
+                Ok(tile) => tile,
+                Err(error) => {
+                    frame.reject_import(|| format!("{error:#}"));
+                    None
+                }
+            }
+        } else {
+            raster_tile(key)?
+        };
+        let Some(tile) = tile else { return Ok(()) };
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
             self.sprite_atlas
@@ -6271,6 +6312,8 @@ impl Window {
             bounds,
             content_mask,
             image_buffer,
+            #[cfg(target_os = "macos")]
+            video_frame: None,
         });
     }
 

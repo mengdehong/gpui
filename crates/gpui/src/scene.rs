@@ -1172,6 +1172,8 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    #[cfg(target_os = "macos")]
+    pub video_frame: Option<std::sync::Arc<video_frame::macos::Frame>>,
 }
 
 impl From<PaintSurface> for Primitive {

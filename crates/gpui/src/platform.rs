@@ -1949,6 +1949,17 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
+    fn video_target(&self) -> Option<video_frame::Target> {
+        None
+    }
+
+    fn get_or_insert_video_frame(
+        &self,
+        _key: AtlasKey,
+        _frame: video_frame::SharedFrame,
+    ) -> Result<Option<AtlasTile>> {
+        anyhow::bail!("当前渲染器无法显示共享视频画面")
+    }
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
@@ -2035,19 +2046,35 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        self.get_or_insert_with_backend(key, |backend, key| {
+            let Some((size, bytes)) = build()? else {
+                return Ok(None);
+            };
+            backend
+                .insert(
+                    key.texture_kind(),
+                    matches!(key, AtlasKey::Image(_)),
+                    size,
+                    &bytes,
+                )
+                .map(Some)
+        })
+    }
+
+    pub fn get_or_insert_with_backend(
+        &mut self,
+        key: AtlasKey,
+        build: impl FnOnce(&mut Backend, &AtlasKey) -> Result<Option<AtlasTile>>,
+    ) -> Result<Option<AtlasTile>> {
         match self.tiles_by_key.entry(key) {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes)) = build()? else {
-                    return Ok(None);
-                };
-                let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                let tile =
-                    self.backend
-                        .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
-                entry.insert(tile);
-                Ok(Some(tile))
+                let tile = build(&mut self.backend, entry.key())?;
+                if let Some(tile) = tile {
+                    entry.insert(tile);
+                }
+                Ok(tile)
             }
         }
     }

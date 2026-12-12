@@ -58,6 +58,7 @@ hot-reload = [
 path = "src/gpui.rs"
 
 [dependencies]
+video-frame.workspace = true
 accesskit.workspace = true
 anyhow.workspace = true
 async-task.workspace = true

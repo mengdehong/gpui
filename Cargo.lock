@@ -2013,6 +2013,7 @@ dependencies = [
  "gpui_shared_string",
  "gpui_sum_tree",
  "gpui_util",
+ "gpui_video_frame",
  "hdrhistogram",
  "heapless",
  "icu_segmenter",
