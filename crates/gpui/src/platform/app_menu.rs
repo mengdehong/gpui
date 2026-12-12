@@ -10,6 +10,8 @@ pub struct Menu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    pub window_menu: bool,
 }
 
 impl Menu {
@@ -19,6 +21,7 @@ impl Menu {
             name: name.into(),
             items: vec![],
             disabled: false,
+            window_menu: false,
         }
     }
 
@@ -34,12 +37,18 @@ impl Menu {
         self
     }
 
+    pub fn window_menu(mut self) -> Self {
+        self.window_menu = true;
+        self
+    }
+
     /// Create an OwnedMenu from this Menu
     pub fn owned(self) -> OwnedMenu {
         OwnedMenu {
             name: self.name.to_string().into(),
             items: self.items.into_iter().map(|item| item.owned()).collect(),
             disabled: self.disabled,
+            window_menu: self.window_menu,
         }
     }
 }
@@ -244,6 +253,8 @@ pub struct OwnedMenu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    pub window_menu: bool,
 }
 
 /// The different kinds of items that can be in a menu
@@ -326,6 +337,10 @@ pub enum OsAction {
 
     /// The 'redo' action
     Redo,
+    About,
+    BringAllToFront,
+    StartDictation,
+    ShowCharacterPalette,
 }
 
 pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
@@ -374,6 +389,8 @@ mod tests {
         assert_eq!(menu.name.as_ref(), "App");
         assert_eq!(menu.items.len(), 2);
         assert!(menu.disabled);
+        assert!(!menu.window_menu);
+        assert!(Menu::new("窗口").window_menu().owned().window_menu);
     }
 
     #[test]
@@ -408,11 +425,7 @@ mod tests {
                 .is_disabled()
         );
 
-        let submenu = MenuItem::submenu(super::Menu {
-            name: "Submenu".into(),
-            items: vec![],
-            disabled: true,
-        });
+        let submenu = MenuItem::submenu(Menu::new("Submenu").disabled(true));
         assert_eq!(
             match &submenu {
                 MenuItem::Submenu(menu) => menu.name.as_ref(),
