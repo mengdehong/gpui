@@ -2036,8 +2036,10 @@ impl Window {
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
 
-        platform_window
-            .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
+        if !cfg!(windows) || window_decorations.is_some() {
+            platform_window
+                .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
+        }
         platform_window.set_background_appearance(window_background);
 
         match window_bounds {

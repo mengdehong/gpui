@@ -110,6 +110,12 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
+            WM_NCMOUSEMOVE | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN
+            | WM_NCMBUTTONDOWN | WM_NCLBUTTONUP | WM_NCRBUTTONUP | WM_NCMBUTTONUP
+                if !self.hide_title_bar.get() =>
+            {
+                None
+            }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -782,7 +788,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if !self.hide_title_bar || self.state.is_fullscreen() || wparam.0 == 0 {
+        if !self.hide_title_bar.get() || self.state.is_fullscreen() || wparam.0 == 0 {
             return None;
         }
 
@@ -866,7 +872,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_create_msg(&self, handle: HWND) -> Option<isize> {
-        if self.hide_title_bar {
+        if self.hide_title_bar.get() {
             notify_frame_changed(handle);
             Some(0)
         } else {
@@ -976,7 +982,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        if self.state.is_fullscreen() {
+        if !self.hide_title_bar.get() || self.state.is_fullscreen() {
             return None;
         }
 
@@ -1001,11 +1007,6 @@ impl WindowsWindowInner {
         } else {
             None
         };
-
-        if !self.hide_title_bar {
-            // If the OS draws the title bar, we don't need to handle hit test messages.
-            return drag_area;
-        }
 
         let dpi = unsafe { GetDpiForWindow(handle) };
         // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
@@ -1833,7 +1834,7 @@ fn get_frame_thicknessy(dpi: u32) -> i32 {
     resize_frame_thickness + padding_thickness
 }
 
-fn notify_frame_changed(handle: HWND) {
+pub(crate) fn notify_frame_changed(handle: HWND) {
     unsafe {
         SetWindowPos(
             handle,

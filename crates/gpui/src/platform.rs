@@ -874,6 +874,7 @@ pub enum WindowDecorations {
     Server,
     /// Client side decorations
     Client,
+    Automatic,
 }
 
 /// A type to describe how this window is currently configured

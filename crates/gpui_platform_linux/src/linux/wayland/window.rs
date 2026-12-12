@@ -126,7 +126,7 @@ pub struct WaylandWindowState {
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
-    decorations: WindowDecorations,
+    client_decorated: bool,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
     maximized: bool,
@@ -631,7 +631,7 @@ impl WaylandWindowState {
             bounds,
             scale: 1.0,
             input_handler: None,
-            decorations: WindowDecorations::Client,
+            client_decorated: true,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
             maximized: false,
@@ -657,8 +657,7 @@ impl WaylandWindowState {
     }
 
     pub fn is_transparent(&self) -> bool {
-        self.decorations == WindowDecorations::Client
-            || self.background_appearance != WindowBackgroundAppearance::Opaque
+        self.client_decorated || self.background_appearance != WindowBackgroundAppearance::Opaque
     }
 
     fn update_subpixel_layout(&mut self) {
@@ -696,9 +695,10 @@ impl WaylandWindowState {
     }
 
     pub fn inset(&self) -> Pixels {
-        match self.decorations {
-            WindowDecorations::Server => px(0.0),
-            WindowDecorations::Client => self.client_inset.unwrap_or(px(0.0)),
+        if self.client_decorated {
+            self.client_inset.unwrap_or(px(0.0))
+        } else {
+            px(0.0)
         }
     }
 }
@@ -1208,7 +1208,7 @@ impl WaylandWindowStatePtr {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
             match mode {
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
-                    self.state.borrow_mut().decorations = WindowDecorations::Server;
+                    self.state.borrow_mut().client_decorated = false;
                     let callback = self.callbacks.borrow_mut().appearance_changed.take();
                     if let Some(mut fun) = callback {
                         fun();
@@ -1216,7 +1216,7 @@ impl WaylandWindowStatePtr {
                     }
                 }
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
-                    self.state.borrow_mut().decorations = WindowDecorations::Client;
+                    self.state.borrow_mut().client_decorated = true;
                     // Update background to be transparent
                     let callback = self.callbacks.borrow_mut().appearance_changed.take();
                     if let Some(mut fun) = callback {
@@ -2222,33 +2222,30 @@ impl PlatformWindow for WaylandWindow {
 
     fn window_decorations(&self) -> Decorations {
         let state = self.borrow();
-        match state.decorations {
-            WindowDecorations::Server => Decorations::Server,
-            WindowDecorations::Client => Decorations::Client {
+        if state.client_decorated {
+            Decorations::Client {
                 tiling: state.tiling,
-            },
+            }
+        } else {
+            Decorations::Server
         }
     }
 
     fn request_decorations(&self, decorations: WindowDecorations) {
-        let mut state = self.borrow_mut();
-        match state.surface_state.decoration().as_ref() {
-            Some(decoration) => {
-                decoration.set_mode(decorations.to_xdg());
-                state.decorations = decorations;
-                update_window(state);
+        use zxdg_toplevel_decoration_v1::Mode;
+
+        let state = self.borrow();
+        if let Some(decoration) = state.surface_state.decoration() {
+            match decorations {
+                WindowDecorations::Client => decoration.set_mode(Mode::ClientSide),
+                WindowDecorations::Server => decoration.set_mode(Mode::ServerSide),
+                WindowDecorations::Automatic => decoration.unset_mode(),
             }
-            None => {
-                if matches!(decorations, WindowDecorations::Server) {
-                    log::info!(
-                        "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
-                    );
-                }
-                state.decorations = WindowDecorations::Client;
-                update_window(state);
-            }
+        } else if decorations == WindowDecorations::Server {
+            log::info!(
+                "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
+            );
         }
-        self.0.request_redraw();
     }
 
     fn window_controls(&self) -> WindowControls {
@@ -2502,8 +2499,7 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
 
     // Client decorations include transparent shadows and antialiased corners,
     // so don't promise the compositor an opaque region.
-    if state.background_appearance == WindowBackgroundAppearance::Opaque
-        && state.decorations == WindowDecorations::Server
+    if state.background_appearance == WindowBackgroundAppearance::Opaque && !state.client_decorated
     {
         region.add(
             area.origin.x,
@@ -2565,19 +2561,6 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     }
 
     region.destroy();
-}
-
-pub(crate) trait WindowDecorationsExt {
-    fn to_xdg(self) -> zxdg_toplevel_decoration_v1::Mode;
-}
-
-impl WindowDecorationsExt for WindowDecorations {
-    fn to_xdg(self) -> zxdg_toplevel_decoration_v1::Mode {
-        match self {
-            WindowDecorations::Client => zxdg_toplevel_decoration_v1::Mode::ClientSide,
-            WindowDecorations::Server => zxdg_toplevel_decoration_v1::Mode::ServerSide,
-        }
-    }
 }
 
 pub(crate) trait ResizeEdgeWaylandExt {

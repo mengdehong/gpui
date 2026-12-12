@@ -286,7 +286,7 @@ pub struct X11WindowState {
     force_render_after_recovery: bool,
     fullscreen: bool,
     client_side_decorations_supported: bool,
-    decorations: WindowDecorations,
+    client_decorated: bool,
     edge_constraints: Option<EdgeConstraints>,
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
@@ -856,7 +856,7 @@ impl X11WindowState {
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 client_side_decorations_supported,
-                decorations: WindowDecorations::Server,
+                client_decorated: false,
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
                 accesskit_adapter: None,
@@ -1873,29 +1873,24 @@ impl PlatformWindow for X11Window {
         let state = self.0.state.borrow();
 
         // Client window decorations require compositor support
-        if !state.client_side_decorations_supported {
+        if !state.client_decorated {
             return Decorations::Server;
         }
 
-        match state.decorations {
-            WindowDecorations::Server => Decorations::Server,
-            WindowDecorations::Client => {
-                let tiling = if state.fullscreen {
-                    Tiling::tiled()
-                } else if let Some(edge_constraints) = &state.edge_constraints {
-                    edge_constraints.to_tiling()
-                } else {
-                    // https://source.chromium.org/chromium/chromium/src/+/main:ui/ozone/platform/x11/x11_window.cc;l=2519;drc=1f14cc876cc5bf899d13284a12c451498219bb2d
-                    Tiling {
-                        top: state.maximized_vertical,
-                        bottom: state.maximized_vertical,
-                        left: state.maximized_horizontal,
-                        right: state.maximized_horizontal,
-                    }
-                };
-                Decorations::Client { tiling }
+        let tiling = if state.fullscreen {
+            Tiling::tiled()
+        } else if let Some(edge_constraints) = &state.edge_constraints {
+            edge_constraints.to_tiling()
+        } else {
+            // https://source.chromium.org/chromium/chromium/src/+/main:ui/ozone/platform/x11/x11_window.cc;l=2519;drc=1f14cc876cc5bf899d13284a12c451498219bb2d
+            Tiling {
+                top: state.maximized_vertical,
+                bottom: state.maximized_vertical,
+                left: state.maximized_horizontal,
+                right: state.maximized_horizontal,
             }
-        }
+        };
+        Decorations::Client { tiling }
     }
 
     fn set_client_inset(&self, inset: Pixels) {
@@ -1945,23 +1940,11 @@ impl PlatformWindow for X11Window {
         }
     }
 
-    fn request_decorations(&self, mut decorations: gpui::WindowDecorations) {
+    fn request_decorations(&self, decorations: WindowDecorations) {
         let mut state = self.0.state.borrow_mut();
-
-        if matches!(decorations, gpui::WindowDecorations::Client)
-            && !state.client_side_decorations_supported
-        {
-            log::info!(
-                "x11: no compositor present, falling back to server-side window decorations"
-            );
-            decorations = gpui::WindowDecorations::Server;
-        }
-
-        // https://github.com/rust-windowing/winit/blob/master/src/platform_impl/linux/x11/util/hint.rs#L53-L87
-        let hints_data: [u32; 5] = match decorations {
-            WindowDecorations::Server => [1 << 1, 0, 1, 0, 0],
-            WindowDecorations::Client => [1 << 1, 0, 0, 0, 0],
-        };
+        let client_decorated =
+            decorations != WindowDecorations::Server && state.client_side_decorations_supported;
+        let hints_data: [u32; 5] = [1 << 1, 0, u32::from(!client_decorated), 0, 0];
 
         let success = check_reply(
             || "X11 ChangeProperty for _MOTIF_WM_HINTS failed.",
@@ -1981,16 +1964,8 @@ impl PlatformWindow for X11Window {
             return;
         };
 
-        match decorations {
-            WindowDecorations::Server => {
-                state.decorations = WindowDecorations::Server;
-                state.update_transparency();
-            }
-            WindowDecorations::Client => {
-                state.decorations = WindowDecorations::Client;
-                state.update_transparency();
-            }
-        }
+        state.client_decorated = client_decorated;
+        state.update_transparency();
 
         drop(state);
         let mut callbacks = self.0.callbacks.borrow_mut();
