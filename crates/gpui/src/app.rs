@@ -3420,6 +3420,28 @@ impl App {
         self.asset_entry::<A>(source).get()
     }
 
+    #[allow(missing_docs)]
+    pub fn peek_asset<A: Asset>(&self, source: &A::Source) -> Option<A::Output> {
+        self.loading_assets
+            .get(&(TypeId::of::<A>(), hash(source)))?
+            .downcast_ref::<CachedLoad<A::Output>>()?
+            .get()
+    }
+
+    #[allow(missing_docs)]
+    pub fn load_asset_with_completion<A: Asset>(
+        &mut self,
+        source: &A::Source,
+        on_completion: impl FnOnce(&A::Output, &mut App) + 'static,
+    ) {
+        let asset_id = (TypeId::of::<A>(), hash(source));
+        if !self.loading_assets.contains_key(&asset_id) {
+            let future = A::load(source.clone(), self);
+            let entry = CachedLoad::with_completion(future, Some(on_completion), self);
+            self.loading_assets.insert(asset_id, Box::new(entry));
+        }
+    }
+
     pub(crate) fn asset_entry<A: Asset>(&mut self, source: &A::Source) -> &CachedLoad<A::Output> {
         let asset_id = (TypeId::of::<A>(), hash(source));
         if !self.loading_assets.contains_key(&asset_id) {
