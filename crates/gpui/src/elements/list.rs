@@ -18,6 +18,7 @@ use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
 use sum_tree::{Bias, SumTree};
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
+type ScrollRouting = dyn Fn(&ScrollEvent, bool, &mut Window, &mut App) -> bool;
 
 /// Construct a new list element
 pub fn list(
@@ -29,6 +30,7 @@ pub fn list(
         render_item: Box::new(render_item),
         style: StyleRefinement::default(),
         sizing_behavior: ListSizingBehavior::default(),
+        scroll_routing: None,
     }
 }
 
@@ -38,12 +40,22 @@ pub struct List {
     render_item: Box<RenderItemFn>,
     style: StyleRefinement,
     sizing_behavior: ListSizingBehavior,
+    scroll_routing: Option<Box<ScrollRouting>>,
 }
 
 impl List {
     /// Set the sizing behavior for the list.
     pub fn with_sizing_behavior(mut self, behavior: ListSizingBehavior) -> Self {
         self.sizing_behavior = behavior;
+        self
+    }
+
+    #[allow(missing_docs)]
+    pub fn with_scroll_routing(
+        mut self,
+        route: impl Fn(&ScrollEvent, bool, &mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.scroll_routing = Some(Box::new(route));
         self
     }
 }
@@ -1608,9 +1620,24 @@ impl Element for List {
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         let mut accumulated_scroll_delta = ScrollDelta::default();
+        let scroll_routing = self.scroll_routing.take();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
+            if phase == DispatchPhase::Bubble {
+                if event.source.is_trackpad()
+                    && let ScrollDelta::Pixels(delta) = event.delta
+                    && delta.x.abs() > delta.y.abs()
+                {
+                    return;
+                }
+                let hit = hitbox_id.should_handle_scroll(window);
+                if !scroll_routing
+                    .as_ref()
+                    .map_or(hit, |route| route(event, hit, window, cx))
+                {
+                    return;
+                }
+                accumulated_scroll_delta =
+                    accumulated_scroll_delta.coalesce(window.content_scroll_delta(event));
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(
                     &scroll_top,
