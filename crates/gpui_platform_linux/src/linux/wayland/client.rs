@@ -1001,6 +1001,12 @@ fn wl_seat_version(version: u32) -> anyhow::Result<u32> {
     Ok(version.clamp(WL_SEAT_MIN_VERSION, WL_SEAT_MAX_VERSION))
 }
 
+/// Whether to bind a `wl_seat` the compositor offers: only the first one. The client drives one pointer and one // ShareX patch: zed#66735
+/// keyboard, and a later seat (an agent's or a remote tool's) must not take them from the user's. // ShareX patch: zed#66735
+fn adopt_seat(already_bound: bool) -> bool { // ShareX patch: zed#66735
+    !already_bound // ShareX patch: zed#66735
+} // ShareX patch: zed#66735
+
 fn wl_output_version(version: u32) -> anyhow::Result<u32> {
     const WL_OUTPUT_MIN_VERSION: u32 = 2;
     const WL_OUTPUT_MAX_VERSION: u32 = 4;
@@ -1057,13 +1063,15 @@ impl WaylandConnection {
             for global in list {
                 match &global.interface[..] {
                     "wl_seat" => {
-                        let binding = globals.registry().bind::<wl_seat::WlSeat, _, _>(
-                            global.name,
-                            wl_seat_version(global.version)?,
-                            &qh,
-                            (),
-                        );
-                        seat = Some((global.name, binding));
+                        if adopt_seat(seat.is_some()) { // ShareX patch: zed#66735
+                            let binding = globals.registry().bind::<wl_seat::WlSeat, _, _>( // ShareX patch: zed#66735
+                                global.name, // ShareX patch: zed#66735
+                                wl_seat_version(global.version)?, // ShareX patch: zed#66735
+                                &qh, // ShareX patch: zed#66735
+                                (), // ShareX patch: zed#66735
+                            ); // ShareX patch: zed#66735
+                            seat = Some((global.name, binding));
+                        } // ShareX patch: zed#66735
                     }
                     "wl_output" => {
                         let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
@@ -1678,6 +1686,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 version,
             } => match &interface[..] {
                 "wl_seat" => {
+                    // `state.wl_seat` is always bound by now: startup fails without a seat. // ShareX patch: zed#66735
+                    if !adopt_seat(true) { // ShareX patch: zed#66735
+                        log::info!("ignoring an extra wl_seat: staying on the first one"); // ShareX patch: zed#66735
+                        return; // ShareX patch: zed#66735
+                    } // ShareX patch: zed#66735
                     let Ok(version) = wl_seat_version(version) else {
                         log::error!("ignoring wl_seat below the required version");
                         return;
@@ -3382,6 +3395,17 @@ mod tests {
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
     }
+
+    #[test] // ShareX patch: zed#66735
+    fn stays_on_the_first_seat() { // ShareX patch: zed#66735
+        assert!(adopt_seat(false)); // ShareX patch: zed#66735
+        assert!(!adopt_seat(true)); // ShareX patch: zed#66735
+        // The startup loop over three seats, in the registry's order. // ShareX patch: zed#66735
+        let bound = [1, 2, 3].into_iter().fold(None, |bound: Option<u32>, name| { // ShareX patch: zed#66735
+            if adopt_seat(bound.is_some()) { Some(name) } else { bound } // ShareX patch: zed#66735
+        }); // ShareX patch: zed#66735
+        assert_eq!(bound, Some(1)); // ShareX patch: zed#66735
+    } // ShareX patch: zed#66735
 
     #[derive(Clone)]
     struct FakeDataOffer {
