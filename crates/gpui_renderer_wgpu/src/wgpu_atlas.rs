@@ -14,6 +14,8 @@ use std::{
 };
 
 use crate::WgpuContext;
+#[cfg(target_os = "linux")]
+use crate::wgpu_video::VideoAtlas;
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -71,6 +73,8 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     pending_uploads: FxHashMap<(AtlasTextureId, u32), PendingUpload>,
     next_texture_generation: u64,
+    #[cfg(target_os = "linux")]
+    video: Option<VideoAtlas>,
     dropped_textures: bool,
     dropped_texture_count: u64,
     #[cfg(not(target_family = "wasm"))]
@@ -81,6 +85,8 @@ pub struct WgpuTextureInfo {
     pub view: wgpu::TextureView,
     /// Distinguishes new textures that reuse an [`AtlasTextureId`].
     pub generation: u64,
+    #[cfg(target_os = "linux")]
+    pub(crate) shared_frame: Option<Arc<video_frame::linux::Frame>>,
 }
 
 impl WgpuAtlas {
@@ -98,6 +104,8 @@ impl WgpuAtlas {
             storage: WgpuAtlasStorage::default(),
             pending_uploads: FxHashMap::default(),
             next_texture_generation: 0,
+            #[cfg(target_os = "linux")]
+            video: None,
             dropped_textures: false,
             dropped_texture_count: 0,
             #[cfg(not(target_family = "wasm"))]
@@ -111,15 +119,26 @@ impl WgpuAtlas {
     }
 
     pub fn from_context(context: &WgpuContext) -> Self {
-        Self::new(
+        let atlas = Self::new(
             context.device.clone(),
             context.queue.clone(),
             context.color_texture_format(),
-        )
+        );
+        #[cfg(target_os = "linux")]
+        {
+            atlas.state.lock().backend.video =
+                VideoAtlas::new(&context.adapter, context.device.clone());
+        }
+        atlas
     }
 
     pub fn before_frame(&self) {
-        self.state.lock().backend.flush_uploads();
+        let mut lock = self.state.lock();
+        lock.backend.flush_uploads();
+        #[cfg(target_os = "linux")]
+        if let Some(video) = &mut lock.backend.video {
+            video.prune();
+        }
     }
 
     pub fn take_dropped_textures(&self) -> bool {
@@ -235,11 +254,30 @@ impl WgpuAtlas {
     /// those sprites rather than assume the texture exists.
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
         let lock = self.state.lock();
+        #[cfg(target_os = "linux")]
+        if id.kind == AtlasTextureKind::Video {
+            let (view, shared_frame) = lock.backend.video.as_ref()?.texture(id)?;
+            return Some(WgpuTextureInfo {
+                view,
+                generation: u64::from(id.index),
+                shared_frame,
+            });
+        }
         let texture = lock.backend.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
             generation: texture.generation,
+            #[cfg(target_os = "linux")]
+            shared_frame: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_video_frames(&self, frames: impl Send + 'static) {
+        let lock = self.state.lock();
+        if let Some(video) = &lock.backend.video {
+            video.retain_until_complete(&lock.backend.queue, frames);
+        }
     }
 
     /// Clears all cached textures and tiles, forcing them to be recreated.
@@ -249,6 +287,10 @@ impl WgpuAtlas {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            #[cfg(target_os = "linux")]
+            if let Some(video) = &mut textures.video {
+                video.clear();
+            }
         });
     }
 
@@ -261,6 +303,10 @@ impl WgpuAtlas {
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            #[cfg(target_os = "linux")]
+            {
+                textures.video = VideoAtlas::new(&context.adapter, context.device.clone());
+            }
             textures.dropped_textures = false;
             #[cfg(not(target_family = "wasm"))]
             {
@@ -339,6 +385,34 @@ impl PlatformAtlas for WgpuAtlas {
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
+
+    #[cfg(target_os = "linux")]
+    fn video_target(&self) -> Option<video_frame::Target> {
+        self.state
+            .lock()
+            .backend
+            .video
+            .as_ref()
+            .map(|video| video_frame::Target::DmaBuf(video.target()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn get_or_insert_video_frame(
+        &self,
+        key: AtlasKey,
+        frame: video_frame::SharedFrame,
+    ) -> Result<Option<AtlasTile>> {
+        let video_frame::SharedFrame::DmaBuf(frame) = frame;
+        self.state
+            .lock()
+            .get_or_insert_with_backend(key, |backend, _| {
+                backend
+                    .video
+                    .as_mut()
+                    .context("当前渲染设备无法显示共享视频画面")?
+                    .insert(&backend.device, &backend.queue, frame)
+            })
+    }
 }
 
 impl AtlasBackend for WgpuAtlasTextures {
@@ -358,6 +432,13 @@ impl AtlasBackend for WgpuAtlasTextures {
 
     fn remove(&mut self, tile: AtlasTile) {
         let id = tile.texture_id;
+        #[cfg(target_os = "linux")]
+        if id.kind == AtlasTextureKind::Video {
+            if let Some(video) = &mut self.video {
+                video.remove(tile);
+            }
+            return;
+        }
         let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;
         };
@@ -379,6 +460,13 @@ impl AtlasBackend for WgpuAtlasTextures {
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        #[cfg(target_os = "linux")]
+        if texture_id.kind == AtlasTextureKind::Video {
+            return self
+                .video
+                .as_ref()
+                .map_or(0, |video| video.texture_bytes(texture_id));
+        }
         self.storage
             .get(texture_id)
             .map_or(0, |texture| texture.byte_size)
@@ -439,6 +527,8 @@ impl WgpuAtlasTextures {
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
+            #[cfg(target_os = "linux")]
+            AtlasTextureKind::Video => unreachable!(),
         };
         let bytes_per_pixel = match format {
             wgpu::TextureFormat::R8Unorm => 1usize,
@@ -569,6 +659,8 @@ impl ops::Index<AtlasTextureKind> for WgpuAtlasStorage {
             AtlasTextureKind::Monochrome => &self.monochrome_textures,
             AtlasTextureKind::Subpixel => &self.subpixel_textures,
             AtlasTextureKind::Polychrome => &self.polychrome_textures,
+            #[cfg(target_os = "linux")]
+            AtlasTextureKind::Video => unreachable!(),
         }
     }
 }
@@ -579,6 +671,8 @@ impl ops::IndexMut<AtlasTextureKind> for WgpuAtlasStorage {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
             AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            #[cfg(target_os = "linux")]
+            AtlasTextureKind::Video => unreachable!(),
         }
     }
 }

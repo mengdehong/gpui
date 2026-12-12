@@ -54,6 +54,12 @@ js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 wgpu = { workspace = true, features = ["webgl"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+glow = "0.18"
+libc.workspace = true
+video-frame.workspace = true
+
 [dev-dependencies]
 criterion.workspace = true
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["bench-support"] }

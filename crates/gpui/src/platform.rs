@@ -2157,6 +2157,8 @@ impl AtlasBackend for HeadlessAtlasBackend {
         let bytes_per_pixel = match kind {
             AtlasTextureKind::Monochrome => 1,
             AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+            #[cfg(target_os = "linux")]
+            AtlasTextureKind::Video => 4,
         };
         let bytes = (size.width.0.max(0) as usize)
             .saturating_mul(size.height.0.max(0) as usize)
@@ -2288,6 +2290,8 @@ pub enum AtlasTextureKind {
     Monochrome = 0,
     Polychrome = 1,
     Subpixel = 2,
+    #[cfg(target_os = "linux")]
+    Video = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -1420,7 +1420,13 @@ impl WgpuRendererCore {
             0,
             bytemuck::bytes_of(&globals),
         );
-        self.prepare_texture_bind_groups(scene);
+        #[cfg(target_os = "linux")]
+        let mut video_uses = SmallVec::new();
+        self.prepare_texture_bind_groups(
+            scene,
+            #[cfg(target_os = "linux")]
+            &mut video_uses,
+        );
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1579,7 +1585,12 @@ impl WgpuRendererCore {
 
         self.resources()
             .queue
-            .submit(std::iter::once(encoder.finish()));
+            .submit(std::iter::once(encoder.finish()))
+            .context("frame submission did not start")?;
+        #[cfg(target_os = "linux")]
+        if !video_uses.is_empty() {
+            self.atlas.retain_video_frames(video_uses);
+        }
         Ok(())
     }
 
@@ -1683,7 +1694,11 @@ impl WgpuRendererCore {
             })
     }
 
-    fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
+    fn prepare_texture_bind_groups(
+        &mut self,
+        scene: &Scene,
+        #[cfg(target_os = "linux")] video_uses: &mut SmallVec<[video_frame::linux::GpuUse; 1]>,
+    ) {
         let mut texture_ids = SmallVec::<[AtlasTextureId; 8]>::new();
         for batch in scene.batches() {
             let texture_id = match batch {
@@ -1708,6 +1723,10 @@ impl WgpuRendererCore {
                     .remove(&texture_id);
                 continue;
             };
+            #[cfg(target_os = "linux")]
+            if let Some(frame) = texture_info.shared_frame {
+                video_uses.push(frame.gpu_use());
+            }
             let is_current = self
                 .resources()
                 .atlas_texture_bind_groups
