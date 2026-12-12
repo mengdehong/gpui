@@ -4,7 +4,7 @@ use std::{
     ops::Range,
     ptr::NonNull,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::Instant,
 };
 
@@ -35,6 +35,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use gpui::ActivityGuard;
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
@@ -46,6 +47,7 @@ use gpui::{
     popup::PopupOptions,
     px, size,
 };
+use gpui_util::ResultExt as _;
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
 #[derive(Default)]
@@ -105,6 +107,8 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+type PendingIdleInhibitor = Weak<Mutex<Option<ActivityGuard>>>;
+
 pub struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
@@ -118,6 +122,7 @@ pub struct WaylandWindowState {
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
     outputs: FxHashMap<ObjectId, Output>,
+    pending_idle_inhibitors: Option<Vec<PendingIdleInhibitor>>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
@@ -556,6 +561,22 @@ pub struct WaylandWindowStatePtr {
 }
 
 impl WaylandWindowState {
+    fn create_idle_inhibitor(&self) -> Option<ActivityGuard> {
+        let manager = self.globals.idle_inhibit_manager.as_ref()?;
+        let backend = self.surface.backend().upgrade()?;
+        let inhibitor = manager.create_inhibitor(&self.surface, &self.globals.qh, ());
+        if !inhibitor.is_alive() {
+            return None;
+        }
+        backend.flush().log_err();
+        Some(ActivityGuard::new(move || {
+            if let Some(backend) = inhibitor.backend().upgrade() {
+                inhibitor.destroy();
+                backend.flush().log_err();
+            }
+        }))
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
@@ -626,6 +647,7 @@ impl WaylandWindowState {
             viewport,
             globals,
             outputs: FxHashMap::default(),
+            pending_idle_inhibitors: Some(Vec::new()),
             display: None,
             renderer: Some(renderer),
             bounds,
@@ -1026,7 +1048,19 @@ impl WaylandWindowStatePtr {
     pub fn frame_callback_fired(&self, signal_at: Option<Instant>) {
         // Another wl_surface commit may have carried this callback while a retry
         // timer owned the render-loop wakeup.
-        self.state.borrow_mut().pending_frame_callback = None;
+        {
+            let mut state = self.state.borrow_mut();
+            state.pending_frame_callback = None;
+            if matches!(
+                state.presentation,
+                PresentationState::Presented | PresentationState::RetryAfterPresent
+            ) && let Some(pending) = state.pending_idle_inhibitors.take()
+            {
+                for guard in pending.into_iter().filter_map(|guard| guard.upgrade()) {
+                    *guard.lock().unwrap() = state.create_idle_inhibitor();
+                }
+            }
+        }
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
             self.frame(signal_at, FrameRequestSource::NativeCallback);
         }
@@ -1938,6 +1972,19 @@ impl PlatformWindow for WaylandWindow {
 
     fn visibility(&self) -> WindowVisibility {
         self.borrow().visibility
+    }
+
+    fn prevent_idle_while_visible(&self) -> Option<ActivityGuard> {
+        let mut state = self.borrow_mut();
+        state.globals.idle_inhibit_manager.as_ref()?;
+        let Some(pending_idle_inhibitors) = state.pending_idle_inhibitors.as_mut() else {
+            return state.create_idle_inhibitor();
+        };
+
+        let pending = Arc::new(Mutex::new(None));
+        pending_idle_inhibitors.retain(|guard| guard.strong_count() != 0);
+        pending_idle_inhibitors.push(Arc::downgrade(&pending));
+        Some(ActivityGuard::new(move || drop(pending)))
     }
 
     fn is_hovered(&self) -> bool {
