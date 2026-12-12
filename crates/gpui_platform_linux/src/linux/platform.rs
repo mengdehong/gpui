@@ -322,19 +322,27 @@ struct StartupEnvironment {
 impl LinuxPlatform {
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
+        Self::with_startup(allowed_modes, || ()).0
+    }
+
+    pub(crate) fn with_startup<T>(
+        allowed_modes: WindowingModes,
+        after_environment: impl FnOnce() -> T,
+    ) -> (Self, T) {
         let startup = StartupEnvironment {
             #[cfg(feature = "wayland")]
             activation_token: crate::linux::take_startup_activation_token_from_environment(),
             #[cfg(feature = "wayland")]
             wayland_socket: crate::linux::take_wayland_socket_from_environment(),
         };
+        let result = after_environment();
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
         let loop_handle = event_loop.handle();
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
             .expect("failed to register Linux event sources");
-        Self {
+        let platform = Self {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
@@ -344,7 +352,8 @@ impl LinuxPlatform {
             startup_environment: RefCell::new(Some(startup)),
             pending_mode: RefCell::new(None),
             transition_waiter: RefCell::new(None),
-        }
+        };
+        (platform, result)
     }
 
     /// Connects in the initial mode, before the app finishes launching.
