@@ -3325,6 +3325,9 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    #[allow(missing_docs)]
+    ZoomIn,
 }
 
 /// A clipboard item that should be copied to the clipboard

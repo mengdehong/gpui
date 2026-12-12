@@ -20,6 +20,7 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::Arrow => Shape::Default,
         CursorStyle::IBeam => Shape::Text,
         CursorStyle::Crosshair => Shape::Crosshair,
+        CursorStyle::ZoomIn => Shape::ZoomIn,
         CursorStyle::ClosedHand => Shape::Grabbing,
         CursorStyle::OpenHand => Shape::Grab,
         CursorStyle::PointingHand => Shape::Pointer,

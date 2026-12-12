@@ -2831,6 +2831,23 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
             CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
             CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
+            CursorStyle::ZoomIn => {
+                let image: *mut AnyObject = msg_send![
+                    class!(NSImage),
+                    imageWithSystemSymbolName: ns_string("plus.magnifyingglass"),
+                    accessibilityDescription: ptr::null_mut::<AnyObject>()
+                ];
+                if image.is_null() {
+                    msg_send![class!(NSCursor), crosshairCursor]
+                } else {
+                    let size: NSSize = msg_send![image, size];
+                    let cursor: *mut AnyObject = msg_send![class!(NSCursor), alloc];
+                    let cursor: *mut AnyObject = msg_send![
+                        cursor, initWithImage: image, hotSpot: NSPoint::new(size.width / 2., size.height / 2.)
+                    ];
+                    msg_send![cursor, autorelease]
+                }
+            }
             CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
             CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],
             CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
