@@ -2150,6 +2150,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_util",
+ "gpui_video_frame",
  "image",
  "libc",
  "log",

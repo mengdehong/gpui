@@ -968,6 +968,46 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
   return ycbcrToRGBTransform * ycbcr;
 }
 
+template <typename T>
+vec<T, 3> video_yuv(float2 uv, texture2d<T> y_texture,
+                    texture2d<T> chroma_texture, constant float4 *color) {
+  constexpr sampler bilinear(filter::linear, address::clamp_to_edge);
+  vec<T, 4> sample = vec<T, 4>(
+      y_texture.sample(bilinear, uv).r,
+      chroma_texture.sample(bilinear, uv + color[3].xy).rg, T(1.0));
+  return vec<T, 3>(dot(vec<T, 4>(color[0]), sample),
+                   dot(vec<T, 4>(color[1]), sample),
+                   dot(vec<T, 4>(color[2]), sample));
+}
+
+fragment half4 video_yuv_fragment(
+    SurfaceFragmentInput input [[stage_in]],
+    texture2d<half> y_texture [[texture(SurfaceInputIndex_YTexture)]],
+    texture2d<half> cb_cr_texture [[texture(SurfaceInputIndex_CbCrTexture)]],
+    constant float4 *color [[buffer(SurfaceInputIndex_Color)]]) {
+  return half4(video_yuv(input.texture_position, y_texture, cb_cr_texture, color), 1.0h);
+}
+
+fragment half4 video_pq_fragment(
+    SurfaceFragmentInput input [[stage_in]],
+    texture2d<float> y_texture [[texture(SurfaceInputIndex_YTexture)]],
+    texture2d<float> cb_cr_texture [[texture(SurfaceInputIndex_CbCrTexture)]],
+    texture3d<half> tone_map [[texture(SurfaceInputIndex_ToneMap)]],
+    constant float4 *color [[buffer(SurfaceInputIndex_Color)]]) {
+  constexpr sampler trilinear(filter::linear, address::clamp_to_edge);
+  float3 rgb = video_yuv(input.texture_position, y_texture, cb_cr_texture, color);
+  float3 coordinate = (saturate(rgb) * color[3].z + 0.5f) / color[3].w;
+  return half4(tone_map.sample(trilinear, coordinate).rgb, 1.0h);
+}
+
+fragment float4 bgra_surface_fragment(
+    SurfaceFragmentInput input [[stage_in]],
+    texture2d<float> video_texture [[texture(SurfaceInputIndex_YTexture)]]) {
+  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
+  return float4(video_texture.sample(texture_sampler, input.texture_position).rgb,
+                1.0);
+}
+
 struct NativeViewVertexOutput {
   float4 position [[position]];
 };
@@ -1061,10 +1101,10 @@ float4 srgb_to_oklab(float4 color) {
   float s_ = pow(s, 1.0/3.0);
 
   return float4(
-   	0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
-   	1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
-   	0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
-   	color.a
+    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    color.a
   );
 }
 
@@ -1079,9 +1119,9 @@ float4 oklab_to_srgb(float4 color) {
   float s = s_ * s_ * s_;
 
   float3 linear_rgb = float3(
-   	4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-   	-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-   	-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
   );
 
   // Convert linear sRGB to non-linear sRGB
