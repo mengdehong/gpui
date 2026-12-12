@@ -2349,6 +2349,7 @@ dependencies = [
  "find-msvc-tools",
  "gpui",
  "gpui_util",
+ "gpui_video_frame",
  "image",
  "itertools 0.14.0",
  "log",
