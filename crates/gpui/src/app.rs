@@ -1777,6 +1777,9 @@ impl App {
         if self.quitting {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
+        if self.windows.is_empty() && self.platform.opening_initial_window() {
+            return Task::ready(self.open_window_sync(options, build_root_view));
+        }
         self.spawn(async move |cx: &mut AsyncApp| {
             cx.update(|cx| {
                 if cx.quitting {
@@ -1817,6 +1820,9 @@ impl App {
                     // where DispatchTree::root_node_id asserts on empty nodes
                     let clear = window.draw(cx);
                     clear.clear(cx);
+                    if cx.platform.opening_initial_window() {
+                        window.present_if_needed();
+                    }
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));
@@ -4174,6 +4180,25 @@ mod test {
                 assert_eq!(Some(display.id()), window.display_id());
             })
             .expect("window exists");
+    }
+
+    #[gpui::test]
+    fn open_window_presents_only_the_initial_window_inline(cx: &mut TestAppContext) {
+        use futures::FutureExt;
+
+        cx.test_platform().opening_initial_window.set(true);
+        cx.update(|cx| {
+            let open = |cx: &mut crate::App| {
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
+            };
+            let first = open(cx).now_or_never().unwrap().unwrap();
+            first
+                .update(cx, |_, window, _| assert!(!window.needs_present()))
+                .unwrap();
+            assert!(open(cx).now_or_never().is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
     }
 
     #[gpui::test]

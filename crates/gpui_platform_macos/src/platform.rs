@@ -1,15 +1,14 @@
 use crate::{
-    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
-    MacWindow, events::key_to_menu_equivalent, main_thread_marker, ns_string,
-    pasteboard::Pasteboard, renderer, set_active_window_cursor_style,
-    system_notifications::NotificationCommand,
+    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardMapper, MacWindow,
+    events::key_to_menu_equivalent, main_thread_marker, ns_string, pasteboard::Pasteboard,
+    renderer, set_active_window_cursor_style, system_notifications::NotificationCommand,
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
 use core_foundation::{runloop::CFRunLoopRun, string::CFStringRef};
 use ctor::ctor;
 use dispatch2::DispatchQueue;
-use futures::channel::oneshot;
+use futures::{FutureExt, channel::oneshot};
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem,
     CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyBindingContextPredicate, Keymap,
@@ -188,6 +187,7 @@ pub(crate) struct MacPlatformState {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
+    initial_window: Option<InitialWindow>,
     headless: bool,
     activation_policy: ActivationPolicy,
     application_created: bool,
@@ -391,7 +391,22 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
     }
 }
 
+struct InitialWindow {
+    renderer: Option<Task<Result<renderer::PreparedRenderer>>>,
+}
+
 impl MacPlatform {
+    pub fn with_initial_window() -> Self {
+        let platform = Self::new(false);
+        let renderer = platform
+            .background_executor()
+            .spawn(async { autoreleasepool(|_| renderer::PreparedRenderer::new()) });
+        platform.0.lock().initial_window = Some(InitialWindow {
+            renderer: Some(renderer),
+        });
+        platform
+    }
+
     pub fn new(headless: bool) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
         let dispatcher = Arc::new(AppleDispatcher::new());
@@ -409,9 +424,6 @@ impl MacPlatform {
             Arc::new(gpui::NoopTextSystem::new())
         };
 
-        let keyboard_layout = MacKeyboardLayout::new();
-        let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
-
         let state = Mutex::new(MacPlatformState {
             headless,
             activation_policy: ActivationPolicy::Regular,
@@ -420,6 +432,7 @@ impl MacPlatform {
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             renderer_context: renderer::Context::default(),
+            initial_window: None,
             general_pasteboard: Pasteboard::general(),
             find_pasteboard: Pasteboard::find(),
             reopen: None,
@@ -441,7 +454,7 @@ impl MacPlatform {
             on_system_wake: None,
             system_power_observers_registered: false,
             menus: None,
-            keyboard_mapper,
+            keyboard_mapper: Rc::default(),
             cursor_visible: Arc::new(AtomicBool::new(true)),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
         });
@@ -608,8 +621,13 @@ impl MacPlatform {
     // Before the app finishes launching there is no delegate yet;
     // `did_finish_launching` registers the observers then.
     fn ensure_system_power_observers(&self) {
-        if self.0.lock().system_power_observers_registered {
-            return;
+        {
+            let state = self.0.lock();
+            if state.system_power_observers_registered
+                || (state.initial_window.is_some() && !state.application_created)
+            {
+                return;
+            }
         }
 
         // The shared application must be created through `APP_CLASS`, or `run`
@@ -648,6 +666,11 @@ impl Platform for MacPlatform {
         self.0.lock().text_system.clone()
     }
 
+    fn opening_initial_window(&self) -> bool {
+        let state = self.0.lock();
+        state.application_created && state.initial_window.is_some()
+    }
+
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
         let mut state = self.0.lock();
         if state.headless {
@@ -683,6 +706,17 @@ impl Platform for MacPlatform {
             mac_platform_ivar(&*app_delegate)
                 .load_ptr::<*mut c_void>(&*app_delegate)
                 .write(self_ptr);
+
+            if self.opening_initial_window() {
+                let launch = self.0.lock().finish_launching.take();
+                if let Some(launch) = launch {
+                    autoreleasepool(|_| {
+                        launch();
+                        let _: () = msg_send![class!(CATransaction), flush];
+                    });
+                }
+                self.0.lock().initial_window = None;
+            }
 
             autoreleasepool(|_| {
                 let _: () = msg_send![app, run];
@@ -832,6 +866,12 @@ impl Platform for MacPlatform {
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
+        {
+            let state = self.0.lock();
+            if state.initial_window.is_some() && !state.application_created {
+                return Vec::new();
+            }
+        }
         MacDisplay::all()
             .map(|screen| Rc::new(screen) as Rc<_>)
             .collect()
@@ -879,15 +919,23 @@ impl Platform for MacPlatform {
             return Err(PopupNotSupportedError.into());
         }
 
-        let (cursor_visible, foreground_executor, background_executor, renderer_context) = {
-            let guard = self.0.lock();
+        let (cursor_visible, foreground_executor, background_executor, renderer_context, prepared) = {
+            let mut guard = self.0.lock();
             (
                 guard.cursor_visible.clone(),
                 guard.foreground_executor.clone(),
                 guard.background_executor.clone(),
                 guard.renderer_context.clone(),
+                guard
+                    .initial_window
+                    .as_mut()
+                    .and_then(|initial| initial.renderer.take()),
             )
         };
+        let prepared = prepared
+            .and_then(FutureExt::now_or_never)
+            .unwrap_or_else(renderer::PreparedRenderer::new)?;
+        let renderer = prepared.create_renderer(renderer_context, false, options.use_display_p3);
 
         Ok(Box::new(MacWindow::open(
             handle,
@@ -895,7 +943,7 @@ impl Platform for MacPlatform {
             cursor_visible,
             foreground_executor,
             background_executor,
-            renderer_context,
+            renderer,
             self.1,
         )?))
     }
@@ -1283,7 +1331,7 @@ impl Platform for MacPlatform {
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
-        Box::new(MacKeyboardLayout::new())
+        Box::new(self.0.lock().keyboard_mapper.layout.clone())
     }
 
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
@@ -1582,8 +1630,7 @@ extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject)
 extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let platform = unsafe { get_mac_platform(this) };
     let mut lock = platform.0.lock();
-    let keyboard_layout = MacKeyboardLayout::new();
-    lock.keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
+    lock.keyboard_mapper = Rc::default();
     if let Some(mut callback) = lock.on_keyboard_layout_change.take() {
         drop(lock);
         callback();

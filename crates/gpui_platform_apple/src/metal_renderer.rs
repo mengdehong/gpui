@@ -138,23 +138,9 @@ pub struct MetalRenderer {
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    #[cfg(target_os = "macos")]
-    bgra_surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    #[cfg(target_os = "macos")]
-    yuv_pipeline_states: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
+    pipelines: MetalPipelines,
     #[cfg(target_os = "macos")]
     hdr_lut: Option<(HdrToSdr, Retained<ProtocolObject<dyn MTLTexture>>)>,
-    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
-    depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
@@ -173,10 +159,11 @@ impl MetalRenderer {
         transparent: bool,
         use_display_p3: bool,
     ) -> Result<Self> {
-        let device = Self::create_device()?;
-        let layer = CAMetalLayer::new();
-        Self::configure_layer(&layer, &device, transparent, use_display_p3);
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+        Ok(PreparedRenderer::new()?.create_renderer(
+            instance_buffer_pool,
+            transparent,
+            use_display_p3,
+        ))
     }
 
     /// Creates a renderer for a CAMetalLayer owned by a platform view, such as
@@ -187,10 +174,10 @@ impl MetalRenderer {
         layer: &CAMetalLayer,
         transparent: bool,
     ) -> Result<Self> {
-        let device = Self::create_device()?;
+        let prepared = PreparedRenderer::new()?;
         let layer = layer.retain();
-        Self::configure_layer(&layer, &device, transparent, false);
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+        Self::configure_layer(&layer, &prepared.device, transparent, false);
+        Ok(prepared.finish(Some(layer), !transparent, instance_buffer_pool))
     }
 
     fn configure_layer(
@@ -235,8 +222,7 @@ impl MetalRenderer {
     /// window, or AppKit. Use `render_scene_to_image()` to render scenes.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Result<Self> {
-        let device = Self::create_device()?;
-        Self::new_internal(device, None, true, instance_buffer_pool)
+        Ok(PreparedRenderer::new()?.finish(None, true, instance_buffer_pool))
     }
 
     #[cfg(target_os = "macos")]
@@ -267,13 +253,37 @@ impl MetalRenderer {
     fn system_default_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>> {
         MTLCreateSystemDefaultDevice().context("accessing a compatible Metal device")
     }
+}
 
-    fn new_internal(
-        device: Retained<ProtocolObject<dyn MTLDevice>>,
-        layer: Option<Retained<CAMetalLayer>>,
-        opaque: bool,
-        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-    ) -> Result<Self> {
+struct MetalPipelines {
+    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    #[cfg(target_os = "macos")]
+    bgra_surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    #[cfg(target_os = "macos")]
+    yuv_pipeline_states: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
+    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+}
+
+pub struct PreparedRenderer {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    is_apple_gpu: bool,
+    is_unified_memory: bool,
+    pipelines: MetalPipelines,
+}
+
+impl PreparedRenderer {
+    pub fn new() -> Result<Self> {
+        let device = MetalRenderer::create_device()?;
         #[cfg(feature = "runtime_shaders")]
         let library = device
             .newLibraryWithSource_options_error(
@@ -415,21 +425,7 @@ impl MetalRenderer {
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
-        let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
-        #[expect(
-            clippy::arc_with_non_send_sync,
-            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
-        )]
-        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
-        Ok(Self {
-            device,
-            layer,
-            presents_with_transaction: false,
-            is_apple_gpu,
-            is_unified_memory,
-            opaque,
-            shows_native_views: false,
-            command_queue,
+        let pipelines = MetalPipelines {
             path_tiles_pipeline_state,
             shadows_pipeline_state,
             quads_pipeline_state,
@@ -442,11 +438,54 @@ impl MetalRenderer {
             bgra_surfaces_pipeline_state,
             #[cfg(target_os = "macos")]
             yuv_pipeline_states,
-            #[cfg(target_os = "macos")]
-            hdr_lut: None,
             native_views_pipeline_state,
             depth_write_state,
             depth_test_state,
+        };
+        Ok(Self {
+            device,
+            command_queue,
+            is_apple_gpu,
+            is_unified_memory,
+            pipelines,
+        })
+    }
+
+    pub fn create_renderer(
+        self,
+        context: Context,
+        transparent: bool,
+        use_display_p3: bool,
+    ) -> MetalRenderer {
+        let layer = CAMetalLayer::new();
+        MetalRenderer::configure_layer(&layer, &self.device, transparent, use_display_p3);
+        self.finish(Some(layer), !transparent, context)
+    }
+
+    fn finish(
+        self,
+        layer: Option<Retained<CAMetalLayer>>,
+        opaque: bool,
+        instance_buffer_pool: Context,
+    ) -> MetalRenderer {
+        let supports_shared_storage = cfg!(target_os = "ios") || self.is_apple_gpu;
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
+        )]
+        let sprite_atlas = Arc::new(MetalAtlas::new(self.device.clone(), supports_shared_storage));
+        MetalRenderer {
+            device: self.device,
+            layer,
+            presents_with_transaction: false,
+            is_apple_gpu: self.is_apple_gpu,
+            is_unified_memory: self.is_unified_memory,
+            opaque,
+            shows_native_views: false,
+            command_queue: self.command_queue,
+            pipelines: self.pipelines,
+            #[cfg(target_os = "macos")]
+            hdr_lut: None,
             depth_texture: None,
             instance_buffer_pool,
             sprite_atlas,
@@ -454,9 +493,11 @@ impl MetalRenderer {
             surface_sizes: Vec::new(),
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
-        })
+        }
     }
+}
 
+impl MetalRenderer {
     pub fn layer(&self) -> Option<&CAMetalLayer> {
         self.layer.as_deref()
     }
@@ -836,7 +877,7 @@ impl MetalRenderer {
         }
 
         self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        command_encoder.setDepthStencilState(Some(&self.pipelines.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -963,8 +1004,8 @@ impl MetalRenderer {
         }
         let quad_count_value = quad_count as u32;
 
-        command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
-        command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+        command_encoder.setRenderPipelineState(&self.pipelines.opaque_quads_pipeline_state);
+        command_encoder.setDepthStencilState(Some(&self.pipelines.depth_write_state));
         // SAFETY: The scene's quads and the copied count match the shader layouts and slots.
         // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
@@ -998,7 +1039,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.native_views_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.native_views_pipeline_state);
         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
         // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
@@ -1027,7 +1068,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.path_tiles_pipeline_state);
         // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1076,7 +1117,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.shadows_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.shadows_pipeline_state);
         // SAFETY: The scene's shadow range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1110,7 +1151,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.quads_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.quads_pipeline_state);
         // SAFETY: The scene's quad range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1144,7 +1185,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.underlines_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.underlines_pipeline_state);
         // SAFETY: The scene's underline range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1186,7 +1227,7 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.monochrome_sprites_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.monochrome_sprites_pipeline_state);
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1237,7 +1278,7 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.polychrome_sprites_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.polychrome_sprites_pipeline_state);
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1313,7 +1354,7 @@ impl MetalRenderer {
                         return Err(error);
                     }
                 };
-                command_encoder.setRenderPipelineState(&self.bgra_surfaces_pipeline_state);
+                command_encoder.setRenderPipelineState(&self.pipelines.bgra_surfaces_pipeline_state);
                 unsafe {
                     command_encoder.setVertexBytes_length_atIndex(
                         ptr::NonNull::from(&texture_size).cast(),
@@ -1354,7 +1395,7 @@ impl MetalRenderer {
                 }
                 continue;
             }
-            command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+            command_encoder.setRenderPipelineState(&self.pipelines.surfaces_pipeline_state);
             anyhow::ensure!(
                 pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                 "unsupported surface pixel format: {pixel_format:#x}"
@@ -1485,7 +1526,7 @@ impl MetalRenderer {
                 HDR_LUT_EDGE as f32,
             ],
         ];
-        encoder.setRenderPipelineState(&self.yuv_pipeline_states[usize::from(hdr)]);
+        encoder.setRenderPipelineState(&self.pipelines.yuv_pipeline_states[usize::from(hdr)]);
         unsafe {
             encoder.setVertexBytes_length_atIndex(
                 ptr::NonNull::from_ref(&texture_size).cast(),

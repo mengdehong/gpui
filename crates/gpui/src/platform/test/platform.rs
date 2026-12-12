@@ -27,6 +27,8 @@ use std::{
 
 /// TestPlatform implements the Platform trait for use in tests.
 pub(crate) struct TestPlatform {
+    #[cfg(test)]
+    pub(crate) opening_initial_window: Cell<bool>,
     pub(crate) platform_info: Cell<crate::PlatformInfo>,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
@@ -214,6 +216,8 @@ impl TestPlatform {
         >,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak| TestPlatform {
+            #[cfg(test)]
+            opening_initial_window: Cell::new(false),
             platform_info: Cell::new(crate::PlatformInfo {
                 os: std::cfg_select! {
                     target_os = "macos" => { crate::OperatingSystem::Mac }
@@ -531,6 +535,11 @@ impl Platform for TestPlatform {
 
     fn run(&self, _on_finish_launching: Box<dyn FnOnce()>) {
         unimplemented!()
+    }
+
+    #[cfg(test)]
+    fn opening_initial_window(&self) -> bool {
+        self.opening_initial_window.get()
     }
 
     fn quit(&self) {}
