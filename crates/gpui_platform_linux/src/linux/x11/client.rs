@@ -48,6 +48,7 @@ use super::{
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
     pressed_button_from_mask, xcb_flush,
+    xim_handler::KeyEventStamp,
 };
 
 use crate::linux::{
@@ -212,6 +213,7 @@ pub struct X11ClientState {
     pub(crate) windows: FxHashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
+    last_key_release_stamp: Option<KeyEventStamp>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
@@ -533,6 +535,7 @@ impl X11Connection {
                 windows: FxHashMap::default(),
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
+                last_key_release_stamp: None,
                 xkb: xkb_state,
                 keyboard_layout,
                 ximc,
@@ -664,6 +667,7 @@ impl X11Client {
             let mut windows_to_refresh = FxHashSet::default();
 
             let mut last_key_release = None;
+            let mut last_key_release_stamp = self.0.borrow().last_key_release_stamp;
 
             // event handlers for new keyboard / remapping refresh the state without using event
             // details, this deduplicates them.
@@ -676,26 +680,29 @@ impl X11Client {
                             Event::Expose(expose_event) => {
                                 windows_to_refresh.insert(expose_event.window);
                             }
-                            Event::KeyRelease(_) => {
+                            Event::KeyRelease(key_release) => {
                                 if let Some(last_keymap_change_event) =
                                     last_keymap_change_event.take()
                                 {
                                     if let Some(last_key_release) = last_key_release.take() {
-                                        events.push(last_key_release);
+                                        events.push((last_key_release, false));
                                     }
-                                    events.push(last_keymap_change_event);
+                                    events.push((last_keymap_change_event, false));
                                 }
 
-                                last_key_release = Some(event);
+                                last_key_release_stamp = Some((&key_release).into());
+                                last_key_release = Some(Event::KeyRelease(key_release));
                             }
                             Event::KeyPress(key_press) => {
+                                let is_held =
+                                    last_key_release_stamp.take() == Some((&key_press).into());
                                 if let Some(last_keymap_change_event) =
                                     last_keymap_change_event.take()
                                 {
                                     if let Some(last_key_release) = last_key_release.take() {
-                                        events.push(last_key_release);
+                                        events.push((last_key_release, false));
                                     }
-                                    events.push(last_keymap_change_event);
+                                    events.push((last_keymap_change_event, false));
                                 }
 
                                 if let Some(Event::KeyRelease(key_release)) =
@@ -706,22 +713,22 @@ impl X11Client {
                                     if key_release.detail != key_press.detail
                                         || key_press.time.saturating_sub(key_release.time) > 20
                                     {
-                                        events.push(Event::KeyRelease(key_release));
+                                        events.push((Event::KeyRelease(key_release), false));
                                     }
                                 }
-                                events.push(Event::KeyPress(key_press));
+                                events.push((Event::KeyPress(key_press), is_held));
                             }
                             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                                 if let Some(release_event) = last_key_release.take() {
-                                    events.push(release_event);
+                                    events.push((release_event, false));
                                 }
                                 last_keymap_change_event = Some(event);
                             }
                             _ => {
                                 if let Some(release_event) = last_key_release.take() {
-                                    events.push(release_event);
+                                    events.push((release_event, false));
                                 }
-                                events.push(event);
+                                events.push((event, false));
                             }
                         }
                     }
@@ -739,22 +746,23 @@ impl X11Client {
                 }
             }
 
+            self.0.borrow_mut().last_key_release_stamp = last_key_release_stamp;
             if let Some(release_event) = last_key_release.take() {
-                events.push(release_event);
+                events.push((release_event, false));
             }
             if let Some(keymap_change_event) = last_keymap_change_event.take() {
-                events.push(keymap_change_event);
+                events.push((keymap_change_event, false));
             }
 
             if events.is_empty() && windows_to_refresh.is_empty() {
                 break;
             }
 
-            for event in events.into_iter() {
+            for (event, is_held) in events {
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
-                    self.handle_event(event);
+                    self.handle_event(event, is_held);
                     continue;
                 }
 
@@ -781,9 +789,9 @@ impl X11Client {
                             continue;
                         }
                         if xim_connected {
-                            self.xim_handle_event(event);
+                            self.xim_handle_event(event, is_held);
                         } else {
-                            self.handle_event(event);
+                            self.handle_event(event, is_held);
                         }
                     }
                     Err(err) => {
@@ -795,7 +803,7 @@ impl X11Client {
                         let mut state = self.0.borrow_mut();
                         state.take_xim();
                         drop(state);
-                        self.handle_event(event);
+                        self.handle_event(event, is_held);
                     }
                 }
             }
@@ -885,7 +893,7 @@ impl X11Client {
             .map(|window_reference| window_reference.window.clone())
     }
 
-    fn handle_event(&self, event: Event) -> Option<()> {
+    fn handle_event(&self, event: Event, is_held: bool) -> Option<()> {
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1211,7 +1219,7 @@ impl X11Client {
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
-                    is_held: false,
+                    is_held,
                     prefer_character_input: false,
                 }));
             }
@@ -1520,8 +1528,8 @@ impl X11Client {
 
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
-            XimCallbackEvent::XimXEvent(event) => {
-                self.handle_event(event);
+            XimCallbackEvent::XimXEvent { event, is_held } => {
+                self.handle_event(event, is_held);
             }
             XimCallbackEvent::XimCommitEvent(window, text) => {
                 self.xim_handle_commit(window, text);
@@ -1532,7 +1540,7 @@ impl X11Client {
         };
     }
 
-    fn xim_handle_event(&self, event: Event) -> Option<()> {
+    fn xim_handle_event(&self, event: Event, is_held: bool) -> Option<()> {
         match event {
             Event::KeyPress(event) | Event::KeyRelease(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1544,20 +1552,26 @@ impl X11Client {
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = event.event;
-                ximc.forward_event(
-                    xim_handler.im_id,
-                    xim_handler.ic_id,
-                    xim::ForwardEventFlag::empty(),
-                    &event,
-                )
-                .context("X11: Failed to forward XIM event")
-                .log_err();
+                if ximc
+                    .forward_event(
+                        xim_handler.im_id,
+                        xim_handler.ic_id,
+                        xim::ForwardEventFlag::empty(),
+                        &event,
+                    )
+                    .context("X11: Failed to forward XIM event")
+                    .log_err()
+                    .is_some()
+                    && is_held
+                {
+                    xim_handler.record_forwarded_repeat(&event);
+                }
                 let mut state = self.0.borrow_mut();
                 state.restore_xim(ximc, xim_handler);
                 drop(state);
             }
             event => {
-                self.handle_event(event);
+                self.handle_event(event, is_held);
             }
         }
         Some(())

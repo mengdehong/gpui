@@ -1,10 +1,29 @@
-use std::default::Default;
+use std::{collections::VecDeque, default::Default};
 
 use x11rb::protocol::{Event, xproto};
 use xim::{AHashMap, AttributeName, Client, ClientError, ClientHandler, InputStyle};
 
+const MAX_PENDING_REPEATS: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyEventStamp {
+    window: xproto::Window,
+    keycode: xproto::Keycode,
+    time: xproto::Timestamp,
+}
+
+impl From<&xproto::KeyPressEvent> for KeyEventStamp {
+    fn from(event: &xproto::KeyPressEvent) -> Self {
+        Self {
+            window: event.event,
+            keycode: event.detail,
+            time: event.time,
+        }
+    }
+}
+
 pub enum XimCallbackEvent {
-    XimXEvent(x11rb::protocol::Event),
+    XimXEvent { event: Event, is_held: bool },
     XimPreeditEvent(xproto::Window, String),
     XimCommitEvent(xproto::Window, String),
 }
@@ -15,6 +34,7 @@ pub struct XimHandler {
     pub connected: bool,
     pub window: xproto::Window,
     pub last_callback_event: Option<XimCallbackEvent>,
+    pending_repeats: VecDeque<KeyEventStamp>,
 }
 
 impl XimHandler {
@@ -25,7 +45,24 @@ impl XimHandler {
             connected: false,
             window: Default::default(),
             last_callback_event: None,
+            pending_repeats: VecDeque::new(),
         }
+    }
+
+    pub(super) fn record_forwarded_repeat(&mut self, event: &xproto::KeyPressEvent) {
+        if self.pending_repeats.len() == MAX_PENDING_REPEATS {
+            self.pending_repeats.pop_front();
+        }
+        self.pending_repeats.push_back(event.into());
+    }
+
+    fn take_forwarded_repeat(&mut self, event: &xproto::KeyPressEvent) -> bool {
+        let stamp = event.into();
+        self.pending_repeats
+            .iter()
+            .position(|pending| *pending == stamp)
+            .and_then(|index| self.pending_repeats.remove(index))
+            .is_some()
     }
 }
 
@@ -90,11 +127,16 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
     ) -> Result<(), ClientError> {
         match xev.response_type {
             x11rb::protocol::xproto::KEY_PRESS_EVENT => {
-                self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev)));
+                self.last_callback_event = Some(XimCallbackEvent::XimXEvent {
+                    is_held: self.take_forwarded_repeat(&xev),
+                    event: Event::KeyPress(xev),
+                });
             }
             x11rb::protocol::xproto::KEY_RELEASE_EVENT => {
-                self.last_callback_event =
-                    Some(XimCallbackEvent::XimXEvent(Event::KeyRelease(xev)));
+                self.last_callback_event = Some(XimCallbackEvent::XimXEvent {
+                    event: Event::KeyRelease(xev),
+                    is_held: false,
+                });
             }
             _ => {}
         }
@@ -129,5 +171,51 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             String::from(preedit_string),
         ));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_repeats_match_their_original_press() {
+        let first = xproto::KeyPressEvent {
+            event: 1,
+            detail: 33,
+            time: 100,
+            ..Default::default()
+        };
+        let second = xproto::KeyPressEvent { time: 101, ..first };
+        let mut handler = XimHandler::new();
+        handler.record_forwarded_repeat(&first);
+        handler.record_forwarded_repeat(&second);
+
+        assert!(!handler.take_forwarded_repeat(&xproto::KeyPressEvent { event: 2, ..first }));
+        assert!(!handler.take_forwarded_repeat(&xproto::KeyPressEvent {
+            detail: 34,
+            ..first
+        }));
+        assert!(handler.take_forwarded_repeat(&second));
+        assert!(handler.take_forwarded_repeat(&first));
+        assert!(!handler.take_forwarded_repeat(&first));
+    }
+
+    #[test]
+    fn repeats_consumed_by_xim_do_not_grow_the_queue() {
+        let mut handler = XimHandler::new();
+        for time in 0..=MAX_PENDING_REPEATS {
+            handler.record_forwarded_repeat(&xproto::KeyPressEvent {
+                time: time as xproto::Timestamp,
+                ..Default::default()
+            });
+        }
+
+        assert_eq!(handler.pending_repeats.len(), MAX_PENDING_REPEATS);
+        assert!(!handler.take_forwarded_repeat(&xproto::KeyPressEvent::default()));
+        assert!(handler.take_forwarded_repeat(&xproto::KeyPressEvent {
+            time: 1,
+            ..Default::default()
+        }));
     }
 }
