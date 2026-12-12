@@ -747,7 +747,10 @@ impl<M: Focusable + EventEmitter<DismissEvent> + Render> ManagedView for M {}
 /// Emitted by implementers of [`ManagedView`] to indicate the view should be dismissed, such as when a view is presented as a modal.
 pub struct DismissEvent;
 
-type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
+pub(crate) struct FrameCallback {
+    callback: Box<dyn FnOnce(&mut Window, &mut App)>,
+    bypass_inactive_throttle: bool,
+}
 
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
@@ -1668,7 +1671,7 @@ impl FramePacer {
 
 fn minimum_frame_interval(
     should_throttle: bool,
-    inactive_without_high_rate_input: bool,
+    should_throttle_inactive: bool,
     inactive_frame_interval: Option<Duration>,
     low_power_frame_interval: Option<Duration>,
     thermal_frame_interval: Option<Duration>,
@@ -1680,7 +1683,7 @@ fn minimum_frame_interval(
     }
 
     [
-        inactive_frame_interval.filter(|_| inactive_without_high_rate_input),
+        inactive_frame_interval.filter(|_| should_throttle_inactive),
         low_power_frame_interval.filter(|_| power_mode == crate::PowerMode::LowPower),
         thermal_frame_interval.filter(|_| {
             matches!(
@@ -2272,13 +2275,18 @@ impl Window {
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
                 let should_throttle = !request_frame_options.require_presentation;
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                let should_throttle_inactive = should_throttle
+                    && !active.get()
+                    && !high_rate_input
+                    && !next_frame_callbacks
+                        .borrow()
+                        .iter()
+                        .any(|frame| frame.bypass_inactive_throttle);
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
                     should_throttle,
-                    inactive_without_high_rate_input,
+                    should_throttle_inactive,
                     inactive_frame_interval,
                     low_power_frame_interval,
                     thermal_frame_interval,
@@ -2327,7 +2335,7 @@ impl Window {
                             && animation_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::AnimationFrameRateLimit
-                        } else if inactive_without_high_rate_input
+                        } else if should_throttle_inactive
                             && inactive_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::InactiveFrameRateLimit
@@ -2347,7 +2355,7 @@ impl Window {
                     handle
                         .update(&mut cx, |_, window, cx| {
                             for callback in pending_next_frame_callbacks {
-                                callback(window, cx);
+                                (callback.callback)(window, cx);
                             }
                         })
                         .with_context(|| {
@@ -3396,7 +3404,18 @@ impl Window {
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
-        RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        self.schedule_next_frame(callback, false);
+    }
+
+    fn schedule_next_frame(
+        &self,
+        callback: impl FnOnce(&mut Window, &mut App) + 'static,
+        bypass_inactive_throttle: bool,
+    ) {
+        RefCell::borrow_mut(&self.next_frame_callbacks).push(FrameCallback {
+            callback: Box::new(callback),
+            bypass_inactive_throttle,
+        });
         self.platform_window.schedule_frame();
         // Next-frame callbacks create frame demand without dirtying the
         // window, so the platform's frame source must be woken explicitly.
@@ -3416,8 +3435,17 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
+        self.schedule_animation_frame(false);
+    }
+
+    #[expect(missing_docs)]
+    pub fn request_animation_frame_while_inactive(&self) {
+        self.schedule_animation_frame(true);
+    }
+
+    fn schedule_animation_frame(&self, bypass_inactive_throttle: bool) {
         let entity = self.current_view();
-        self.on_next_frame(move |_, cx| cx.notify(entity));
+        self.schedule_next_frame(move |_, cx| cx.notify(entity), bypass_inactive_throttle);
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -3434,7 +3462,7 @@ impl Window {
         let callbacks = self.next_frame_callbacks.take();
         let count = callbacks.len();
         for callback in callbacks {
-            callback(self, cx);
+            (callback.callback)(self, cx);
         }
         count
     }
