@@ -5,6 +5,8 @@ use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
 use gpui_util::ResultExt;
 use parking_lot::Mutex;
+#[cfg(not(target_family = "wasm"))]
+use raw_window_handle::RawWindowHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
@@ -15,6 +17,8 @@ pub struct WgpuContext {
     pub adapter: wgpu::Adapter,
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) compositor_gpu: Option<CompositorGpuHint>,
     backend: WgpuBackend,
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
@@ -136,7 +140,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, false)
+        Self::new_with_options(instance, surface, config, compositor_gpu, None, false)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -146,18 +150,26 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, true)
+        Self::new_with_options(instance, surface, config, compositor_gpu, None, true)
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn new_with_options(
+    pub(crate) fn new_with_options(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
+        window: Option<RawWindowHandle>,
         reject_software: bool,
     ) -> anyhow::Result<Self> {
         let device_id_filter = Self::device_id_filter();
+        let prefer_niri_gl = cfg!(target_os = "linux")
+            && matches!(window, Some(RawWindowHandle::Wayland(_)))
+            && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+                desktop
+                    .split(':')
+                    .any(|entry| entry.eq_ignore_ascii_case("niri"))
+            });
 
         // Select an adapter by actually testing surface configuration with the real device.
         // This is the only reliable way to determine compatibility on hybrid GPU systems.
@@ -168,6 +180,7 @@ impl WgpuContext {
                 surface,
                 config,
                 compositor_gpu.as_ref(),
+                prefer_niri_gl,
                 reject_software,
             ))?;
 
@@ -178,6 +191,7 @@ impl WgpuContext {
             queue,
             dual_source_blending,
             color_texture_format,
+            compositor_gpu,
         ))
     }
 
@@ -213,7 +227,7 @@ impl WgpuContext {
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
                 let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
-                Self::sort_adapters(&mut adapters, device_id_filter, None);
+                Self::sort_adapters(&mut adapters, device_id_filter, None, false);
 
                 for adapter in adapters {
                     let adapter_info = adapter.get_info();
@@ -264,6 +278,7 @@ impl WgpuContext {
                 queue,
                 dual_source_blending,
                 color_texture_format,
+                None,
             ),
             target_format,
         ))
@@ -300,6 +315,7 @@ impl WgpuContext {
         queue: wgpu::Queue,
         dual_source_blending: bool,
         color_texture_format: TextureFormat,
+        compositor_gpu: Option<CompositorGpuHint>,
     ) -> Self {
         let errors = DeviceErrorState::install(&device);
 
@@ -315,6 +331,7 @@ impl WgpuContext {
             adapter,
             device: Arc::new(device),
             queue: Arc::new(queue),
+            compositor_gpu,
             backend,
             dual_source_blending,
             color_texture_format,
@@ -526,6 +543,7 @@ impl WgpuContext {
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<&CompositorGpuHint>,
+        prefer_niri_gl: bool,
         reject_software: bool,
     ) -> anyhow::Result<(
         wgpu::Adapter,
@@ -544,7 +562,12 @@ impl WgpuContext {
             log::info!("GPUI_DEVICE_ID filter: {:#06x}", device_id);
         }
 
-        Self::sort_adapters(&mut adapters, device_id_filter, compositor_gpu);
+        Self::sort_adapters(
+            &mut adapters,
+            device_id_filter,
+            compositor_gpu,
+            prefer_niri_gl,
+        );
 
         // Log all available adapters (in sorted order)
         log::info!("Found {} GPU adapter(s):", adapters.len());
@@ -604,19 +627,25 @@ impl WgpuContext {
         anyhow::bail!("No GPU adapter found that can configure the display surface")
     }
 
-    /// Sort adapters into a single priority order. Tiers (from highest to lowest):
-    ///
-    /// 1. GPUI_DEVICE_ID match — explicit user override
-    /// 2. Compositor GPU match — the GPU the display server is rendering on
-    /// 3. Device type (Discrete > Integrated > Other > Virtual > Cpu).
-    ///    "Other" ranks above "Virtual" because OpenGL seems to count as "Other".
-    /// 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
     #[cfg(not(target_family = "wasm"))]
     fn sort_adapters(
         adapters: &mut [wgpu::Adapter],
         device_id_filter: Option<u32>,
         compositor_gpu: Option<&CompositorGpuHint>,
+        prefer_niri_gl: bool,
     ) {
+        let niri_gl_vendor = compositor_gpu
+            .filter(|hint| {
+                if !prefer_niri_gl {
+                    return false;
+                }
+                let mut devices = adapters.iter().map(wgpu::Adapter::get_info).filter(|info| {
+                    info.backend == wgpu::Backend::Vulkan && info.vendor == hint.vendor_id
+                });
+                matches!((devices.next(), devices.next()), (Some(info), None) if
+                    info.device == hint.device_id && info.device_type != wgpu::DeviceType::Cpu)
+            })
+            .map(|hint| hint.vendor_id);
         adapters.sort_by_key(|adapter| {
             let info = adapter.get_info();
             // Backends like OpenGL report device=0 for all adapters, so
@@ -626,6 +655,11 @@ impl WgpuContext {
                 Some(id) if device_known && info.device == id => 0,
                 _ => 1,
             };
+            let niri_gl_priority = !(niri_gl_vendor == Some(info.vendor)
+                && info.backend == wgpu::Backend::Gl
+                && info.device_type != wgpu::DeviceType::Cpu
+                && info.driver_info.contains(" Mesa ")
+                && !info.name.starts_with("softpipe"));
             let compositor_match: u8 = match compositor_gpu {
                 Some(hint)
                     if device_known
@@ -650,6 +684,7 @@ impl WgpuContext {
 
             (
                 user_override,
+                niri_gl_priority,
                 compositor_match,
                 type_priority,
                 backend_priority,

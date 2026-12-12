@@ -254,11 +254,13 @@ pub struct WgpuRenderer {
     /// Shared GPU context for device recovery coordination (unused on WASM).
     #[allow(dead_code)]
     context: Option<GpuContext>,
-    /// Compositor GPU hint for adapter selection (unused on WASM).
     #[allow(dead_code)]
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
+    transparent: bool,
+    #[allow(dead_code)]
+    preferred_present_mode: Option<wgpu::PresentMode>,
     atlas: Arc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
@@ -340,15 +342,18 @@ impl WgpuRenderer {
                 context.check_compatible_with_surface(&surface)?;
                 context
             }
-            None => ctx_ref.insert(WgpuContext::new(
+            None => ctx_ref.insert(WgpuContext::new_with_options(
                 instance,
                 &surface,
                 &config,
                 compositor_gpu,
+                Some(window_handle.as_raw()),
+                false,
             )?),
         };
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
+        let compositor_gpu = compositor_gpu.or(context.compositor_gpu);
 
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
@@ -512,6 +517,8 @@ impl WgpuRenderer {
             compositor_gpu,
             state: RendererState::Ready { surface, core },
             surface_config,
+            transparent: config.transparent,
+            preferred_present_mode: config.preferred_present_mode,
             atlas,
             transparent_alpha_mode,
             opaque_alpha_mode,
@@ -1034,6 +1041,7 @@ impl WgpuRenderer {
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
+        self.transparent = transparent;
         let new_alpha_mode = if transparent {
             self.transparent_alpha_mode
         } else {
@@ -2138,7 +2146,9 @@ impl WgpuRenderer {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
+        self.transparent = config.transparent;
         if let Some(mode) = config.preferred_present_mode {
+            self.preferred_present_mode = Some(mode);
             self.surface_config.present_mode = mode;
         }
 
@@ -2210,8 +2220,8 @@ impl WgpuRenderer {
                 width: gpui::DevicePixels(self.surface_config.width as i32),
                 height: gpui::DevicePixels(self.surface_config.height as i32),
             },
-            transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
-            preferred_present_mode: Some(self.surface_config.present_mode),
+            transparent: self.transparent,
+            preferred_present_mode: self.preferred_present_mode,
         };
 
         let surface = if needs_new_context {
@@ -2229,11 +2239,13 @@ impl WgpuRenderer {
 
             let instance = WgpuContext::instance(Some(Box::new(window.clone())));
             let surface = create_surface(&instance, window_handle.as_raw())?;
-            let new_context = WgpuContext::new_rejecting_software(
+            let new_context = WgpuContext::new_with_options(
                 instance,
                 &surface,
                 &config,
                 self.compositor_gpu,
+                Some(window_handle.as_raw()),
+                true,
             )?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface
