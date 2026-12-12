@@ -368,6 +368,7 @@ pub(crate) struct WaylandClientState {
     pub gpu_context: GpuContext,
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+    seat_global: u32,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
@@ -400,13 +401,11 @@ pub(crate) struct WaylandClientState {
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
-    axis_source: AxisSource,
     pub mouse_location: Option<Point<Pixels>>,
-    continuous_scroll_delta: Option<Point<Pixels>>,
-    discrete_scroll_delta: Option<Point<f32>>,
+    scroll_frame: ScrollFrame,
+    finger_scroll_axes: Point<bool>,
     vertical_modifier: f32,
     horizontal_modifier: f32,
-    scroll_event_received: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -425,6 +424,15 @@ pub(crate) struct WaylandClientState {
     registrations: Vec<RegistrationToken>,
     pub common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
+}
+
+#[derive(Default)]
+struct ScrollFrame {
+    source: Option<AxisSource>,
+    continuous: Option<Point<Pixels>>,
+    discrete: Option<Point<f32>>,
+    moving: Point<bool>,
+    stopped: Point<bool>,
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -566,6 +574,40 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
+    fn cancel_pointer_scroll(&mut self) -> Option<(WaylandWindowStatePtr, PlatformInput)> {
+        self.scroll_frame = ScrollFrame::default();
+        let axes = std::mem::take(&mut self.finger_scroll_axes);
+        if !axes.x && !axes.y {
+            return None;
+        }
+        Some((
+            self.mouse_focused_window.clone()?,
+            PlatformInput::Scroll(ScrollEvent {
+                position: self.mouse_location?,
+                delta: ScrollDelta::Pixels(Point::default()),
+                modifiers: self.modifiers,
+                touch_phase: TouchPhase::Cancelled,
+                source: ScrollSource::Trackpad,
+            }),
+        ))
+    }
+
+    fn discrete_scroll(&mut self, axis: wl_pointer::Axis, steps: f32) {
+        let delta = self.scroll_frame.discrete.get_or_insert_default();
+        match axis {
+            _ if self.modifiers.shift => {
+                delta.x += steps * self.horizontal_modifier * SCROLL_LINES;
+            }
+            wl_pointer::Axis::VerticalScroll => {
+                delta.y += steps * self.vertical_modifier * SCROLL_LINES;
+            }
+            wl_pointer::Axis::HorizontalScroll => {
+                delta.x += steps * self.horizontal_modifier * SCROLL_LINES;
+            }
+            _ => {}
+        }
+    }
+
     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
         let Some(startup_activation_token) = self.startup_activation_token.take() else {
             return;
@@ -1005,7 +1047,7 @@ impl WaylandConnection {
             .context("failed to initialize Wayland registry")?;
         let qh = event_queue.handle();
 
-        let mut seat: Option<wl_seat::WlSeat> = None;
+        let mut seat = None;
         #[allow(clippy::mutable_key_type)]
         let mut in_progress_outputs = FxHashMap::default();
         #[allow(clippy::mutable_key_type)]
@@ -1015,12 +1057,13 @@ impl WaylandConnection {
             for global in list {
                 match &global.interface[..] {
                     "wl_seat" => {
-                        seat = Some(globals.registry().bind::<wl_seat::WlSeat, _, _>(
+                        let binding = globals.registry().bind::<wl_seat::WlSeat, _, _>(
                             global.name,
                             wl_seat_version(global.version)?,
                             &qh,
                             (),
-                        ));
+                        );
+                        seat = Some((global.name, binding));
                     }
                     "wl_output" => {
                         let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
@@ -1044,7 +1087,7 @@ impl WaylandConnection {
 
         let (frame_ping, frame_ping_source) =
             calloop::ping::make_ping().context("failed to create Wayland frame ping")?;
-        let seat = seat.context("Wayland compositor does not provide wl_seat")?;
+        let (seat_global, seat) = seat.context("Wayland compositor does not provide wl_seat")?;
         let foreground_executor = common.borrow().foreground_executor.clone();
         let background_executor = common.borrow().background_executor.clone();
         let globals = Globals::new(
@@ -1074,6 +1117,7 @@ impl WaylandConnection {
             gpu_context,
             compositor_gpu,
             wl_seat: seat,
+            seat_global,
             wl_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
@@ -1123,11 +1167,9 @@ impl WaylandConnection {
                 platform: false,
             },
             capslock: Capslock { on: false },
-            scroll_event_received: false,
-            axis_source: AxisSource::Wheel,
             mouse_location: None,
-            continuous_scroll_delta: None,
-            discrete_scroll_delta: None,
+            scroll_frame: ScrollFrame::default(),
+            finger_scroll_axes: Point::default(),
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
             button_pressed: None,
@@ -1640,6 +1682,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                         log::error!("ignoring wl_seat below the required version");
                         return;
                     };
+                    let cancel_scroll = state.cancel_pointer_scroll();
                     if let Some(wl_pointer) = state.wl_pointer.take() {
                         wl_pointer.release();
                     }
@@ -1648,6 +1691,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     }
                     state.wl_seat.release();
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    state.seat_global = name;
+                    drop(state);
+                    if let Some((window, input)) = cancel_scroll {
+                        window.handle_input(input);
+                    }
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
@@ -1665,6 +1713,17 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if name == state.seat_global {
+                    let cancel_scroll = state.cancel_pointer_scroll();
+                    if let Some(pointer) = state.wl_pointer.take() {
+                        pointer.release();
+                    }
+                    drop(state);
+                    if let Some((window, input)) = cancel_scroll {
+                        window.handle_input(input);
+                    }
+                    return;
+                }
                 let Some(id) = state.output_globals.remove(&name) else {
                     return;
                 };
@@ -1989,6 +2048,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
         {
             let client = state.get_client();
             let mut state = client.borrow_mut();
+            if seat != &state.wl_seat {
+                return;
+            }
             if capabilities.contains(wl_seat::Capability::Keyboard) {
                 let keyboard = seat.get_keyboard(qh, ());
 
@@ -2010,6 +2072,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_keyboard = Some(keyboard);
             }
+            let cancel_scroll = state.cancel_pointer_scroll();
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 let pointer = seat.get_pointer(qh, ());
 
@@ -2029,11 +2092,15 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     },
                 );
 
-                if let Some(wl_pointer) = &state.wl_pointer {
+                if let Some(wl_pointer) = state.wl_pointer.replace(pointer) {
                     wl_pointer.release();
                 }
-
-                state.wl_pointer = Some(pointer);
+            } else if let Some(wl_pointer) = state.wl_pointer.take() {
+                wl_pointer.release();
+            }
+            drop(state);
+            if let Some((window, input)) = cancel_scroll {
+                window.handle_input(input);
             }
         }
     }
@@ -2424,6 +2491,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
+        if state.wl_pointer.as_ref() != Some(wl_pointer) {
+            return;
+        }
+
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -2468,6 +2539,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                let cancel_scroll = state.cancel_pointer_scroll();
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
@@ -2480,6 +2552,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.cursor_hidden_window = None;
 
                     drop(state);
+                    if let Some((window, input)) = cancel_scroll {
+                        window.handle_input(input);
+                    }
                     focused_window.handle_input(input);
                     focused_window.set_hovered(false);
                 }
@@ -2633,130 +2708,128 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
 
-            // Axis Events
             wl_pointer::Event::AxisSource {
-                axis_source: WEnum::Value(axis_source),
+                axis_source: WEnum::Value(source),
             } => {
-                state.axis_source = axis_source;
+                state.scroll_frame.source = Some(source);
             }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
                 ..
             } => {
-                if state.axis_source == AxisSource::Wheel {
-                    return;
-                }
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => 1.0,
-                };
-                state.scroll_event_received = true;
-                let scroll_delta = state
-                    .continuous_scroll_delta
-                    .get_or_insert(point(px(0.0), px(0.0)));
-                let modifier = 3.0;
                 match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += px(value as f32 * modifier * axis_modifier);
-                    }
+                    wl_pointer::Axis::VerticalScroll => state.scroll_frame.moving.y |= value != 0.,
                     wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += px(value as f32 * modifier * axis_modifier);
+                        state.scroll_frame.moving.x |= value != 0.
                     }
-                    _ => unreachable!(),
+                    _ => return,
+                }
+                let value = value as f32 * 3.0;
+                let vertical = state.vertical_modifier;
+                let horizontal = state.horizontal_modifier;
+                let shift = state.modifiers.shift;
+                let delta = state.scroll_frame.continuous.get_or_insert_default();
+                match axis {
+                    wl_pointer::Axis::VerticalScroll if !shift => delta.y += px(value * vertical),
+                    _ => delta.x += px(value * horizontal),
                 }
             }
+            wl_pointer::Event::AxisStop {
+                axis: WEnum::Value(axis),
+                ..
+            } => match axis {
+                wl_pointer::Axis::VerticalScroll => state.scroll_frame.stopped.y = true,
+                wl_pointer::Axis::HorizontalScroll => state.scroll_frame.stopped.x = true,
+                _ => {}
+            },
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
                 discrete,
-            } => {
-                state.scroll_event_received = true;
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => 1.0,
-                };
-
-                let scroll_delta = state.discrete_scroll_delta.get_or_insert(point(0.0, 0.0));
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            } => state.discrete_scroll(axis, discrete as f32),
             wl_pointer::Event::AxisValue120 {
                 axis: WEnum::Value(axis),
                 value120,
-            } => {
-                state.scroll_event_received = true;
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => unreachable!(),
-                };
-
-                let scroll_delta = state.discrete_scroll_delta.get_or_insert(point(0.0, 0.0));
-                let wheel_percent = value120 as f32 / 120.0;
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            } => state.discrete_scroll(axis, value120 as f32 / 120.0),
             wl_pointer::Event::Frame => {
-                if state.scroll_event_received {
-                    state.scroll_event_received = false;
-                    let continuous = state.continuous_scroll_delta.take();
-                    let discrete = state.discrete_scroll_delta.take();
-                    if let Some(continuous) = continuous {
-                        if let Some(window) = state.mouse_focused_window.clone() {
-                            let input = PlatformInput::Scroll(ScrollEvent {
-                                position: state.mouse_location.unwrap(),
-                                delta: ScrollDelta::Pixels(continuous),
-                                modifiers: state.modifiers,
-                                touch_phase: TouchPhase::Moved,
-                                source: ScrollSource::Pointer,
-                            });
-                            drop(state);
-                            window.handle_input(input);
-                        }
-                    } else if let Some(discrete) = discrete
-                        && let Some(window) = state.mouse_focused_window.clone()
+                let frame = std::mem::take(&mut state.scroll_frame);
+                let Some(window) = state.mouse_focused_window.clone() else {
+                    return;
+                };
+                let Some(position) = state.mouse_location else {
+                    return;
+                };
+                let axes = &mut state.finger_scroll_axes;
+                let active = axes.x || axes.y;
+                let finger = match frame.source {
+                    Some(AxisSource::Finger) => true,
+                    None => active && frame.discrete.is_none(),
+                    _ => false,
+                };
+                let mut events = SmallVec::<[_; 2]>::new();
+                if finger {
+                    axes.x |= frame.moving.x;
+                    axes.y |= frame.moving.y;
+                    if let Some(delta) = frame.continuous
+                        && (frame.moving.x || frame.moving.y)
                     {
-                        let input = PlatformInput::Scroll(ScrollEvent {
-                            position: state.mouse_location.unwrap(),
-                            delta: ScrollDelta::Lines(discrete),
-                            modifiers: state.modifiers,
-                            touch_phase: TouchPhase::Moved,
-                            source: ScrollSource::Pointer,
-                        });
-                        drop(state);
-                        window.handle_input(input);
+                        let phase = if active {
+                            TouchPhase::Moved
+                        } else {
+                            TouchPhase::Started
+                        };
+                        events.push((ScrollDelta::Pixels(delta), phase, ScrollSource::Trackpad));
                     }
+
+                    let moving = axes.x || axes.y;
+                    axes.x &= !frame.stopped.x;
+                    axes.y &= !frame.stopped.y;
+                    if moving && !axes.x && !axes.y {
+                        events.push((
+                            ScrollDelta::Pixels(Point::default()),
+                            TouchPhase::Ended,
+                            ScrollSource::Trackpad,
+                        ));
+                    }
+                } else {
+                    if active {
+                        *axes = Point::default();
+                        events.push((
+                            ScrollDelta::Pixels(Point::default()),
+                            TouchPhase::Cancelled,
+                            ScrollSource::Trackpad,
+                        ));
+                    }
+                    let delta = match (frame.discrete, frame.source) {
+                        (Some(delta), _) => Some(ScrollDelta::Lines(delta)),
+                        (_, Some(AxisSource::Wheel)) => None,
+                        _ => frame.continuous.map(ScrollDelta::Pixels),
+                    };
+                    if let Some(delta) = delta {
+                        let source = if !delta.precise()
+                            && matches!(
+                                frame.source,
+                                None | Some(AxisSource::Wheel | AxisSource::WheelTilt)
+                            )
+                        {
+                            ScrollSource::Wheel
+                        } else {
+                            ScrollSource::Pointer
+                        };
+                        events.push((delta, TouchPhase::Moved, source));
+                    }
+                }
+
+                let modifiers = state.modifiers;
+                drop(state);
+                for (delta, touch_phase, source) in events {
+                    window.handle_input(PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta,
+                        modifiers,
+                        touch_phase,
+                        source,
+                    }));
                 }
             }
             _ => {}
@@ -2804,6 +2877,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 surface: _,
                 fingers: _,
             } => {
+                let cancel_scroll = state.cancel_pointer_scroll();
                 state.pinch_scale = 1.0;
                 let input = PlatformInput::Pinch(PinchEvent {
                     position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
@@ -2812,6 +2886,9 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                     phase: TouchPhase::Started,
                 });
                 drop(state);
+                if let Some((window, input)) = cancel_scroll {
+                    window.handle_input(input);
+                }
                 window.handle_input(input);
             }
             zwp_pointer_gesture_pinch_v1::Event::Update { time: _, scale, .. } => {

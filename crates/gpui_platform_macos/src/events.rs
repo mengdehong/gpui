@@ -267,9 +267,36 @@ pub(crate) unsafe fn platform_input_from_native(
                 })
             }),
             NSEventType::ScrollWheel => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
+                let precise = native_event.hasPreciseScrollingDeltas();
+                let contact = native_event.phase();
+                let momentum = native_event.momentumPhase();
+                let source = if !precise && momentum.is_empty() {
+                    ScrollSource::Wheel
+                } else if precise && NSEvent::isSwipeTrackingFromScrollEventsEnabled() {
+                    if !momentum.is_empty() {
+                        ScrollSource::TrackpadMomentum
+                    } else if contact.intersects(
+                        NSEventPhase::Began
+                            | NSEventPhase::Changed
+                            | NSEventPhase::Stationary
+                            | NSEventPhase::Ended
+                            | NSEventPhase::Cancelled,
+                    ) {
+                        ScrollSource::Trackpad
+                    } else {
+                        ScrollSource::Pointer
+                    }
+                } else {
+                    ScrollSource::Pointer
+                };
+                let phase = match if momentum.is_empty() {
+                    contact
+                } else {
+                    momentum
+                } {
+                    NSEventPhase::Began => TouchPhase::Started,
                     NSEventPhase::Ended => TouchPhase::Ended,
+                    NSEventPhase::Cancelled => TouchPhase::Cancelled,
                     _ => TouchPhase::Moved,
                 };
 
@@ -278,7 +305,7 @@ pub(crate) unsafe fn platform_input_from_native(
                     native_event.scrollingDeltaY() as f32,
                 );
 
-                let delta = if native_event.hasPreciseScrollingDeltas() {
+                let delta = if precise {
                     ScrollDelta::Pixels(raw_data.map(px))
                 } else {
                     ScrollDelta::Lines(raw_data)
@@ -292,7 +319,7 @@ pub(crate) unsafe fn platform_input_from_native(
                     delta,
                     touch_phase: phase,
                     modifiers: read_modifiers(native_event),
-                    source: ScrollSource::Pointer,
+                    source,
                 })
             }),
             NSEventType::LeftMouseDragged
