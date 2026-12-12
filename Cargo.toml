@@ -16,6 +16,7 @@ members = [
     "crates/gpui_scheduler",
     "crates/gpui_shared_string",
     "crates/gpui_util",
+    "crates/gpui_video_frame",
     "crates/http_client",
     "crates/refineable",
     "crates/refineable/derive_refineable",
@@ -44,6 +45,7 @@ gpui_renderer_wgpu = { path = "crates/gpui_renderer_wgpu" , package = "gpui_rend
 gpui_scheduler = { path = "crates/gpui_scheduler" , package = "gpui_scheduler", version = "=0.3.0" }
 gpui_shared_string = { path = "crates/gpui_shared_string" , package = "gpui_shared_string", version = "=0.3.0" }
 gpui_util = { path = "crates/gpui_util" , package = "gpui_util", version = "=0.3.0" }
+video-frame = { path = "crates/gpui_video_frame", package = "gpui_video_frame" }
 http_client = { path = "crates/http_client" , package = "gpui_http_client", version = "=0.3.0" }
 refineable = { path = "crates/refineable" , package = "gpui_refineable", version = "=0.3.0" }
 sum_tree = { path = "crates/sum_tree" , package = "gpui_sum_tree", version = "=0.3.0" }

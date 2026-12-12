@@ -1477,6 +1477,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
+name = "drm-fourcc"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0aafbcdb8afc29c1a7ee5fbe53b5d62f4565b35a042a662ca9fecd0b54dae6f4"
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2566,6 +2572,17 @@ dependencies = [
  "log",
  "rustc-hash 2.1.4",
  "which",
+]
+
+[[package]]
+name = "gpui_video_frame"
+version = "0.3.0"
+dependencies = [
+ "drm-fourcc",
+ "image",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "windows 0.62.2",
 ]
 
 [[package]]
