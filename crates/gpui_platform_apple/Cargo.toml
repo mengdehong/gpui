@@ -63,6 +63,8 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLCommandQueue",
     "MTLDepthStencil",
     "MTLDevice",
+    "MTLDataType",
+    "MTLFunctionConstantValues",
     "MTLDrawable",
     "MTLLibrary",
     "MTLPixelFormat",
@@ -88,3 +90,6 @@ serde_json.workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["test-support"] }
 objc2-core-video = { workspace = true, features = ["CVBase"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+half = "2.7"

@@ -2118,6 +2118,7 @@ dependencies = [
  "gpui",
  "gpui_util",
  "gpui_video_frame",
+ "half",
  "image",
  "libc",
  "log",

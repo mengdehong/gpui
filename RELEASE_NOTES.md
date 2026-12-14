@@ -42,6 +42,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui_platform_macos: Display PQ-encoded BT.2020 CoreVideo frames with extended dynamic range on supported displays, keeping screenshots and SDR displays tone-mapped to SDR.
+
 ### Changed
 
 ### Fixed

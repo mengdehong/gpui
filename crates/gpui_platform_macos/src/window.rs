@@ -672,6 +672,8 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
+    hdr_video: bool,
+    edr_headroom: Option<f32>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -842,6 +844,15 @@ impl MacWindowState {
             minimize: buttons.minimize.frame(),
             zoom: buttons.zoom.frame(),
         })
+    }
+
+    fn video_headroom(&self) -> Option<f32> {
+        if !self.hdr_video {
+            return None;
+        }
+        let screen = self.native_window().screen()?;
+        (screen.maximumPotentialExtendedDynamicRangeColorComponentValue() > 1.)
+            .then(|| screen.maximumExtendedDynamicRangeColorComponentValue() as f32)
     }
 
     fn native_window(&self) -> &NSWindow {
@@ -1048,7 +1059,10 @@ impl MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        this.hdr_video = renderer::has_hdr_video(scene);
+        let headroom = this.video_headroom();
+        this.edr_headroom = headroom;
+        this.renderer.draw_with_edr(scene, headroom);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -1221,6 +1235,8 @@ impl MacWindow {
                     cursor_visible,
                     frame_source,
                     renderer,
+                    hdr_video: false,
+                    edr_headroom: None,
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -1447,6 +1463,23 @@ impl MacWindow {
                 Some(handle)
             } else {
                 None
+            }
+        }
+    }
+
+    pub(crate) fn refresh_hdr_windows(mtm: MainThreadMarker) {
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        for window in app.windows().iter() {
+            // SAFETY: AppKit retains these windows on the main thread. Check the
+            // GPUI class and initialized state before accessing its ivar.
+            let state = unsafe {
+                if !is_gpui_window(Retained::as_ptr(&window).cast_mut().cast()) {
+                    continue;
+                }
+                window_state_if_set(&window)
+            };
+            if let Some(state) = state {
+                refresh_hdr_video(&state);
             }
         }
     }
@@ -3418,6 +3451,7 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
         .spawn({
             let window_state = window_state.clone();
             async move {
+                refresh_hdr_video(&window_state);
                 let mut state = window_state.lock();
                 let visibility = visibility(&state);
                 if state.last_visibility == Some(visibility) {
@@ -3603,6 +3637,25 @@ extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObje
     report_display_change(&window_state);
 }
 
+fn refresh_hdr_video(window_state: &Rc<Mutex<MacWindowState>>) {
+    let mut state = window_state.lock();
+    if !state.hdr_video
+        || visibility(&state) != WindowVisibility::Visible
+        || state.video_headroom() == state.edr_headroom
+    {
+        return;
+    }
+    let Some(mut callback) = state.request_frame_callback.take() else {
+        return;
+    };
+    drop(state);
+    callback(RequestFrameOptions {
+        require_presentation: true,
+        ..Default::default()
+    });
+    window_state.lock().request_frame_callback = Some(callback);
+}
+
 fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
     let executor = window_state.lock().foreground_executor.clone();
     // AppKit can post screen changes while GPUI is updating a window, e.g.
@@ -3611,6 +3664,7 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
         .spawn({
             let window_state = window_state.clone();
             async move {
+                refresh_hdr_video(&window_state);
                 let callback = window_state.lock().display_changed_callback.take();
                 if let Some(mut callback) = callback {
                     callback();
