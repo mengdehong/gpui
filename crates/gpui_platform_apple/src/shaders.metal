@@ -1000,6 +1000,13 @@ vec<T, 3> video_yuv(float2 uv, texture2d<T> y_texture,
                    dot(vec<T, 4>(color[2]), sample));
 }
 
+half4 expand_sdr(float3 p3, float headroom) {
+  float luminance = dot(p3, float3(0.228975f, 0.691739f, 0.079286f));
+  float highlight = saturate(2.0f * luminance - 1.0f);
+  float gain = 1.0f + (headroom - 1.0f) * highlight * highlight;
+  return half4(half3(p3 * gain), 1.0h);
+}
+
 fragment half4 video_yuv_fragment(
     SurfaceFragmentInput input [[stage_in]],
     texture2d<half> y_texture [[texture(SurfaceInputIndex_YTexture)]],
@@ -1015,18 +1022,10 @@ fragment half4 video_yuv_fragment(
   float3 p3 = color[4].x == 0.0f
       ? srgb_to_p3(linear)
       : float3x3(color[4].xyz, color[5].xyz, color[6].xyz) * linear;
-  float luminance = dot(p3, float3(0.228975f, 0.691739f, 0.079286f));
-  float highlight = saturate(2.0f * luminance - 1.0f);
-  float gain = 1.0f + (color[3].w - 1.0f) * highlight * highlight;
-  return half4(half3(p3 * gain), 1.0h);
+  return expand_sdr(p3, color[3].w);
 }
 
-fragment half4 video_edr_fragment(
-    SurfaceFragmentInput input [[stage_in]],
-    texture2d<float> y_texture [[texture(SurfaceInputIndex_YTexture)]],
-    texture2d<float> cb_cr_texture [[texture(SurfaceInputIndex_CbCrTexture)]],
-    constant float4 *color [[buffer(SurfaceInputIndex_Color)]]) {
-  float3 pq = saturate(video_yuv(input.texture_position, y_texture, cb_cr_texture, color));
+float3 map_pq(float3 pq, float peak, float headroom) {
   float3 p = pow(pq, float3(32.0f / 2523.0f));
   float3 linear = pow(max(p - 3424.0f / 4096.0f, 0.0f) /
                       (2413.0f / 128.0f - 2392.0f / 128.0f * p),
@@ -1039,8 +1038,6 @@ fragment half4 video_edr_fragment(
     float luma = dot(linear, float3(0.2627f, 0.6780f, 0.0593f));
     rgb = mix(rgb, float3(luma), -minimum / (luma - minimum));
   }
-  float peak = color[3].z;
-  float headroom = color[3].w;
   float maximum = max3(rgb.r, rgb.g, rgb.b);
   float knee = min(1.0f, headroom * 0.75f);
   if (maximum > knee && peak > headroom) {
@@ -1050,7 +1047,16 @@ fragment half4 video_edr_fragment(
   } else if (maximum > headroom) {
     rgb *= headroom / maximum;
   }
-  return half4(half3(rgb), 1.0h);
+  return rgb;
+}
+
+fragment half4 video_edr_fragment(
+    SurfaceFragmentInput input [[stage_in]],
+    texture2d<float> y_texture [[texture(SurfaceInputIndex_YTexture)]],
+    texture2d<float> cb_cr_texture [[texture(SurfaceInputIndex_CbCrTexture)]],
+    constant float4 *color [[buffer(SurfaceInputIndex_Color)]]) {
+  float3 pq = saturate(video_yuv(input.texture_position, y_texture, cb_cr_texture, color));
+  return half4(half3(map_pq(pq, color[3].z, color[3].w)), 1.0h);
 }
 
 fragment half4 video_pq_fragment(
@@ -1067,10 +1073,22 @@ fragment half4 video_pq_fragment(
 
 fragment float4 bgra_surface_fragment(
     SurfaceFragmentInput input [[stage_in]],
-    texture2d<float> video_texture [[texture(SurfaceInputIndex_YTexture)]]) {
-  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
-  return sdr_output(float4(video_texture.sample(texture_sampler, input.texture_position).rgb,
-                1.0));
+    texture2d<float> video_texture [[texture(SurfaceInputIndex_YTexture)]],
+    constant float2 &params [[buffer(SurfaceInputIndex_Color)]]) {
+  constexpr sampler bilinear(filter::linear, address::clamp_to_edge);
+  float3 rgb = video_texture.sample(bilinear, input.texture_position).rgb;
+  if (params.x > 0.0f) {
+    float3 p3 = map_pq(rgb, 1000.0f / 203.0f, max(params.y, 1.0f));
+    if (output_space != 0u) return float4(p3, 1.0f);
+    float3 srgb = float3x3(float3(1.224745f, -0.042058f, -0.019642f),
+                           float3(-0.224904f, 1.042081f, -0.078655f),
+                           float3(0.0f, 0.0f, 1.098537f)) * p3;
+    return float4(linear_to_srgb(saturate(srgb)), 1.0f);
+  }
+  if (output_space != 0u && params.y > 1.0f) {
+    return float4(expand_sdr(srgb_to_p3(decode_srgb(rgb)), min(params.y, 2.0f)));
+  }
+  return sdr_output(float4(rgb, 1.0f));
 }
 
 struct NativeViewVertexOutput {

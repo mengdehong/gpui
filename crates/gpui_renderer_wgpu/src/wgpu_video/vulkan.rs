@@ -15,6 +15,7 @@ use wgpu::hal::{api::Vulkan, vulkan};
 
 use super::{VideoCompletions, VideoImports, VideoTexture, video_texture_extent};
 
+const HDR_FORMAT: vk::Format = vk::Format::A2B10G10R10_UNORM_PACK32;
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const IMAGE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_SRC;
 const MEMORY_HANDLE: vk::ExternalMemoryHandleTypeFlags =
@@ -98,29 +99,35 @@ fn probe(adapter: &vulkan::Adapter) -> Option<Target> {
         return None;
     }
 
-    let mut external_info =
-        vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(MEMORY_HANDLE);
-    let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-        .drm_format_modifier(Buffer::MODIFIER)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    let info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(FORMAT)
-        .ty(vk::ImageType::TYPE_2D)
-        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(IMAGE_USAGE)
-        .push_next(&mut external_info)
-        .push_next(&mut modifier_info);
-    let mut external_props = vk::ExternalImageFormatProperties::default();
-    let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
-    unsafe { raw.get_physical_device_image_format_properties2(physical, &info, &mut props) }
-        .ok()?;
-    if !external_props
-        .external_memory_properties
-        .external_memory_features
-        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-    {
-        return None;
-    }
+    let importable = |format| {
+        let mut external_info =
+            vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(MEMORY_HANDLE);
+        let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+            .drm_format_modifier(Buffer::MODIFIER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(IMAGE_USAGE)
+            .push_next(&mut external_info)
+            .push_next(&mut modifier_info);
+        let mut external_props = vk::ExternalImageFormatProperties::default();
+        let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
+        unsafe { raw.get_physical_device_image_format_properties2(physical, &info, &mut props) }
+            .ok()?;
+        if !external_props
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+        {
+            return None;
+        }
+
+        Some(())
+    };
+    importable(FORMAT)?;
+    let hdr = importable(HDR_FORMAT).is_some();
 
     let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
     let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
@@ -132,7 +139,7 @@ fn probe(adapter: &vulkan::Adapter) -> Option<Target> {
         drm.render_major.try_into().ok()?,
         drm.render_minor.try_into().ok()?,
     )?;
-    Some(Target { render_node })
+    Some(Target { render_node, hdr })
 }
 
 fn render_node(major: u32, minor: u32) -> Option<PathBuf> {
@@ -319,7 +326,7 @@ impl ImportedImage {
         let extent = video_texture_extent(buffer);
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(FORMAT)
+            .format(if buffer.ten_bit { HDR_FORMAT } else { FORMAT })
             .extent(vk::Extent3D {
                 width: extent.width,
                 height: extent.height,

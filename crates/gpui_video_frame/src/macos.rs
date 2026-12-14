@@ -1,6 +1,8 @@
-mod yuv;
+use crate::yuv;
 
-pub use yuv::{Color, HDR_LUT_EDGE, Hdr10, HdrToSdr, Matrix, Planes, Primaries, Range, Transfer, Yuv};
+pub use yuv::{
+    Color, HDR_LUT_EDGE, Hdr10, HdrToSdr, Matrix, Planes, Primaries, Range, Transfer, Yuv,
+};
 
 use std::{
     slice,
@@ -14,8 +16,8 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
     CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
-    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPlaneCount, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetWidthOfPlane, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount,
+    CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
     CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVReturnSuccess,
 };
 
@@ -34,7 +36,12 @@ unsafe impl Sync for Frame {}
 
 impl Frame {
     pub fn new(image_buffer: CFRetained<CVPixelBuffer>, feedback: Arc<ImportFeedback>) -> Self {
-        Self { image_buffer, feedback, yuv: None, sdr_to_hdr: AtomicBool::new(false) }
+        Self {
+            image_buffer,
+            feedback,
+            yuv: None,
+            sdr_to_hdr: AtomicBool::new(false),
+        }
     }
 
     pub fn new_yuv(
@@ -71,7 +78,12 @@ impl Frame {
         if !supported {
             return None;
         }
-        let yuv = Yuv { color, pts, generation, planes };
+        let yuv = Yuv {
+            color,
+            pts,
+            generation,
+            planes,
+        };
         Some(Self {
             image_buffer,
             feedback,
@@ -80,8 +92,18 @@ impl Frame {
         })
     }
 
+    pub fn packed_pq(&self) -> bool {
+        self.yuv.is_none()
+            && CVPixelBufferGetPixelFormatType(&self.image_buffer)
+                == objc2_core_video::kCVPixelFormatType_ARGB2101010LEPacked
+    }
+
     pub fn set_sdr_to_hdr(&self, enabled: bool) {
-        if self.yuv.is_some_and(|yuv| yuv.color.transfer != Transfer::Pq) {
+        if self
+            .yuv
+            .is_none_or(|yuv| yuv.color.transfer != Transfer::Pq)
+            && !self.packed_pq()
+        {
             self.sdr_to_hdr.store(enabled, Ordering::Relaxed);
         }
     }
@@ -139,10 +161,28 @@ impl Frame {
         let readable = !base.is_null() && stride >= row_bytes;
         if readable {
             let output_row_bytes = output_width as usize * 4;
-            for (row, output) in image.as_mut().chunks_exact_mut(output_row_bytes).enumerate() {
+            for (row, output) in image
+                .as_mut()
+                .chunks_exact_mut(output_row_bytes)
+                .enumerate()
+            {
                 let source_y = row * height as usize / output_height as usize;
-                let input = unsafe { slice::from_raw_parts(base.add(source_y * stride), row_bytes) };
-                if output_width == width {
+                let input =
+                    unsafe { slice::from_raw_parts(base.add(source_y * stride), row_bytes) };
+                if self.packed_pq() {
+                    for (column, pixel) in output.chunks_exact_mut(4).enumerate() {
+                        let i = column * width as usize / output_width as usize * 4;
+                        let value = u32::from_le_bytes([
+                            input[i],
+                            input[i + 1],
+                            input[i + 2],
+                            input[i + 3],
+                        ]);
+                        let rgb =
+                            [20, 10, 0].map(|shift| ((value >> shift) & 1023_u32) as f32 / 1023.);
+                        pixel.copy_from_slice(&crate::pq_to_bgra(rgb));
+                    }
+                } else if output_width == width {
                     output.copy_from_slice(input);
                     for alpha in output.iter_mut().skip(3).step_by(4) {
                         *alpha = 255;
@@ -220,7 +260,11 @@ impl Plane<'_> {
     }
 }
 
-fn yuv_image(buffer: &CVPixelBuffer, yuv: Yuv, [width, height]: [u32; 2]) -> Result<BgraImage, String> {
+fn yuv_image(
+    buffer: &CVPixelBuffer,
+    yuv: Yuv,
+    [width, height]: [u32; 2],
+) -> Result<BgraImage, String> {
     let plane = |index, channels| {
         let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
         let width = CVPixelBufferGetWidthOfPlane(buffer, index);
@@ -231,7 +275,12 @@ fn yuv_image(buffer: &CVPixelBuffer, yuv: Yuv, [width, height]: [u32; 2]) -> Res
             return Err("YUV 视频帧的平面无效".to_owned());
         }
         let data = unsafe { slice::from_raw_parts(base, stride * height) };
-        Ok(Plane { data, stride, width, height })
+        Ok(Plane {
+            data,
+            stride,
+            width,
+            height,
+        })
     };
     let luma = plane(0, 1)?;
     let chroma = plane(1, 2)?;
@@ -252,8 +301,8 @@ fn yuv_image(buffer: &CVPixelBuffer, yuv: Yuv, [width, height]: [u32; 2]) -> Res
             chroma.sample(chroma_position, 0, 2, yuv.planes),
             chroma.sample(chroma_position, 1, 2, yuv.planes),
         ];
-        let rgb =
-            conversion.map(|[y, cb, cr, bias]| y * signal[0] + cb * signal[1] + cr * signal[2] + bias);
+        let rgb = conversion
+            .map(|[y, cb, cr, bias]| y * signal[0] + cb * signal[1] + cr * signal[2] + bias);
         let [r, g, b] = tone.map_or(rgb, |tone| tone.map(rgb)).map(yuv::quantize);
         *pixel = image::Rgba([b, g, r, 255]);
     }

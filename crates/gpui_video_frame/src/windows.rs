@@ -1,6 +1,9 @@
 use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use windows::{
@@ -23,16 +26,24 @@ use windows::{
     core::{Error, Interface, PCWSTR, Result},
 };
 
-use crate::ImportFeedback;
+use crate::{ImportFeedback, Presentation};
 
 const FRAME_KEY: u64 = 0;
 
 #[derive(Clone)]
-pub struct Target(ID3D11Device);
+pub struct Target(ID3D11Device, Arc<AtomicBool>);
 
 impl Target {
     pub fn new(device: ID3D11Device) -> Self {
-        Self(device)
+        Self::with_hdr_support(device, Arc::default())
+    }
+
+    pub fn with_hdr_support(device: ID3D11Device, hdr: Arc<AtomicBool>) -> Self {
+        Self(device, hdr)
+    }
+
+    pub fn supports_hdr(&self) -> bool {
+        self.1.load(Ordering::Relaxed)
     }
 
     pub fn adapter(&self) -> Result<IDXGIAdapter> {
@@ -41,6 +52,7 @@ impl Target {
 }
 
 pub struct Slot {
+    pub ten_bit: bool,
     size: [u32; 2],
     local: ID3D11Texture2D,
     shared: ID3D11Texture2D,
@@ -51,7 +63,16 @@ pub struct Slot {
 
 impl Slot {
     pub fn new(device: &ID3D11Device, target: &Target, size: [u32; 2]) -> Result<Self> {
-        let mut desc = texture_desc(size);
+        Self::with_bit_depth(device, target, size, false)
+    }
+
+    pub fn with_bit_depth(
+        device: &ID3D11Device,
+        target: &Target,
+        size: [u32; 2],
+        ten_bit: bool,
+    ) -> Result<Self> {
+        let mut desc = texture_desc_with_bit_depth(size, ten_bit);
         let local = create_texture(device, &desc)?;
         desc.MiscFlags =
             (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX).0 as u32;
@@ -68,6 +89,7 @@ impl Slot {
             consumer.OpenSharedResource1(handle)?
         };
         Ok(Self {
+            ten_bit,
             size,
             local,
             producer_mutex: shared.cast()?,
@@ -90,6 +112,15 @@ impl Slot {
         context: &ID3D11DeviceContext,
         feedback: Arc<ImportFeedback>,
     ) -> Result<Frame> {
+        self.publish_with_presentation(context, feedback, Presentation::default())
+    }
+
+    pub fn publish_with_presentation(
+        self: &Arc<Self>,
+        context: &ID3D11DeviceContext,
+        feedback: Arc<ImportFeedback>,
+        presentation: Presentation,
+    ) -> Result<Frame> {
         acquire(&self.producer_mutex)?;
         unsafe {
             context.CopyResource(&self.shared, &self.local);
@@ -98,11 +129,16 @@ impl Slot {
             self.local.GetDevice()?.GetDeviceRemovedReason()?;
             release?;
         }
-        Ok(Frame { slot: self.clone(), feedback })
+        Ok(Frame {
+            slot: self.clone(),
+            feedback,
+            presentation,
+        })
     }
 }
 
 pub struct Frame {
+    pub presentation: Presentation,
     slot: Arc<Slot>,
     feedback: Arc<ImportFeedback>,
 }
@@ -143,21 +179,38 @@ impl Frame {
     }
 }
 
-pub fn texture_desc([width, height]: [u32; 2]) -> D3D11_TEXTURE2D_DESC {
+pub fn texture_desc(size: [u32; 2]) -> D3D11_TEXTURE2D_DESC {
+    texture_desc_with_bit_depth(size, false)
+}
+
+pub fn texture_desc_with_bit_depth(
+    [width, height]: [u32; 2],
+    ten_bit: bool,
+) -> D3D11_TEXTURE2D_DESC {
     D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Format: if ten_bit {
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
         ..Default::default()
     }
 }
 
-pub fn create_texture(device: &ID3D11Device, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+pub fn create_texture(
+    device: &ID3D11Device,
+    desc: &D3D11_TEXTURE2D_DESC,
+) -> Result<ID3D11Texture2D> {
     let mut texture = None;
     unsafe { device.CreateTexture2D(desc, None, Some(&mut texture))? };
     texture.ok_or_else(|| Error::new(E_FAIL, "D3D11 未返回纹理"))

@@ -273,6 +273,13 @@ impl WgpuAtlas {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn set_hdr_surface(&self, supported: bool) {
+        if let Some(video) = &mut self.state.lock().backend.video {
+            video.hdr_surface = supported;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn retain_video_frames(&self, frames: impl Send + 'static) {
         let lock = self.state.lock();
         if let Some(video) = &lock.backend.video {

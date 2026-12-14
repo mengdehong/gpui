@@ -5,12 +5,14 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    uint hdr_output;
+    uint global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
     uint batch_start_index;
-    uint3 batch_pad;
+    uint video_flags;
+    uint2 batch_pad;
 };
 
 Texture2D<float4> t_sprite: register(t0);
@@ -152,6 +154,40 @@ float3 linear_to_srgb(float3 color) {
 // Convert sRGB to linear RGB
 float3 srgb_to_linear(float3 color) {
     return pow(color, float3(2.2, 2.2, 2.2));
+}
+
+float4 output_color(float4 color) {
+    if (hdr_output != 0u) {
+        color.rgb = srgb_to_linear(saturate(color.rgb));
+    }
+    return color;
+}
+
+float3 video_output(float3 rgb, uint flags) {
+    uint range = flags & 3u;
+    if (range == 1u) {
+        float3 signal = pow(saturate(rgb), 32.0 / 2523.0);
+        float3 bt2020 = pow(max(signal - 3424.0 / 4096.0, 0.0) /
+            (2413.0 / 128.0 - (2392.0 / 128.0) * signal), 16384.0 / 2610.0);
+        float3 sc = mul(float3x3(1.660491, -0.587641, -0.072850,
+            -0.12455, 1.1329, -0.008349,
+            -0.018151, -0.100579, 1.11873), bt2020);
+        if (hdr_output != 0u) {
+            return sc * (10000.0 / 80.0);
+        }
+        sc *= 10000.0 / 203.0;
+        float peak = max(0.0, max(sc.r, max(sc.g, sc.b)));
+        return linear_to_srgb(saturate(sc / (1.0 + peak)));
+    }
+    if (hdr_output == 0u) {
+        return rgb;
+    }
+    float3 sc = srgb_to_linear(saturate(rgb));
+    if (range == 2u) {
+        float luma = dot(sc, float3(0.2126, 0.7152, 0.0722));
+        sc *= 1.0 + smoothstep(0.45, 1.0, luma);
+    }
+    return sc;
 }
 
 /// Hsla to sRGB conversion.
@@ -556,7 +592,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
     if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return input.background.color0;
+        return output_color(input.background.color0);
     }
 
     Quad quad = quads[input.quad_id];
@@ -620,7 +656,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 
     // Fast path for points that must be part of the background
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return background;
+        return output_color(background);
     }
 
     // Signed distance of the point to the outside edge of the quad's border
@@ -830,7 +866,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         color = over(background, border_color);
     }
 
-    return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
+    return output_color(color) * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
 }
 
 /*
@@ -865,7 +901,7 @@ OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint ins
 }
 
 float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
-    return input.color;
+    return output_color(input.color);
 }
 
 /*
@@ -999,7 +1035,7 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         alpha *= saturate(0.5 - element_distance);
     }
 
-    return input.color * float4(1., 1., 1., alpha);
+    return output_color(input.color) * float4(1., 1., 1., alpha);
 }
 
 /*
@@ -1141,7 +1177,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     float2 center = floor(input.position.xy) + 0.5;
     if (input.background.tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-        return input.background.color0;
+        return output_color(input.background.color0);
     }
     PathTile tile = path_tiles[input.tile_id];
     PathPaint paint = path_paints[tile.paint];
@@ -1176,7 +1212,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
 
     float4 color =
         background_color(input.background, paint.color, paint.bounds, input.position.xy);
-    return float4(color.rgb, color.a * coverage);
+    return output_color(float4(color.rgb, color.a * coverage));
 }
 
 /*
@@ -1223,7 +1259,7 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     const float WAVE_HEIGHT_RATIO = 0.8;
 
     if ((input.underline_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return input.color;
+        return output_color(input.color);
     }
 
     Underline underline = underlines[input.underline_id];
@@ -1242,7 +1278,7 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     float distance_from_bottom_border = distance_in_pixels + half_thickness;
     float alpha = saturate(
         0.5 - max(-distance_from_bottom_border, distance_from_top_border));
-    return input.color * float4(1., 1., 1., alpha);
+    return output_color(input.color) * float4(1., 1., 1., alpha);
 }
 
 /*
@@ -1341,7 +1377,7 @@ float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float e
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
-    return float4(input.color.rgb, input.color.a * alpha_corrected);
+    return output_color(float4(input.color.rgb, input.color.a * alpha_corrected));
 }
 
 MonochromeSpriteFragmentInput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
@@ -1356,7 +1392,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
     float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
 
     SubpixelSpriteFragmentOutput output;
-    output.foreground = float4(input.color.rgb, 1.0f);
+    output.foreground = output_color(float4(input.color.rgb, 1.0f));
     output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
     return output;
 }
@@ -1383,6 +1419,7 @@ struct PolychromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float opacity: TEXCOORD1;
+    nointerpolation uint video: TEXCOORD2;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1401,11 +1438,28 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
+    output.video = video_flags;
     return output;
 }
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    if ((input.video & 4u) != 0u) {
+        uint width, height;
+        t_sprite.GetDimensions(width, height);
+        float2 dx = float2(1.0 / width, 0.0);
+        float2 dy = float2(0.0, 1.0 / height);
+        float3 n = t_sprite.SampleLevel(s_sprite, input.tile_position - dy, 0).rgb;
+        float3 e = t_sprite.SampleLevel(s_sprite, input.tile_position + dx, 0).rgb;
+        float3 w = t_sprite.SampleLevel(s_sprite, input.tile_position - dx, 0).rgb;
+        float3 s = t_sprite.SampleLevel(s_sprite, input.tile_position + dy, 0).rgb;
+        float3 lo = min(min(n, s), min(e, w));
+        float3 hi = max(max(n, s), max(e, w));
+        float3 detail = color.rgb - 0.25 * (n + s + e + w);
+        float3 strength = 0.4 * saturate(1.0 - (hi - lo));
+        color.rgb = clamp(color.rgb + strength * detail, min(lo, color.rgb), max(hi, color.rgb));
+    }
+    color.rgb = video_output(color.rgb, input.video);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return float4(color.rgb, color.a * input.opacity);
     }

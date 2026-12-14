@@ -7,14 +7,16 @@ use std::{
 
 use drm_fourcc::DrmFourcc;
 
-use crate::ImportFeedback;
+use crate::{ImportFeedback, VideoRange};
 
 #[derive(Clone)]
 pub struct Target {
     pub render_node: PathBuf,
+    pub hdr: bool,
 }
 
 pub struct Buffer {
+    pub ten_bit: bool,
     pub fd: OwnedFd,
     pub width: u32,
     pub height: u32,
@@ -25,10 +27,19 @@ pub struct Buffer {
 impl Buffer {
     pub const FORMAT: DrmFourcc = DrmFourcc::Abgr8888;
     pub const MODIFIER: u64 = 0;
+
+    pub fn format(ten_bit: bool) -> DrmFourcc {
+        if ten_bit {
+            DrmFourcc::Abgr2101010
+        } else {
+            Self::FORMAT
+        }
+    }
 }
 
 pub struct Frame {
     pub buffer: Arc<Buffer>,
+    pub range: VideoRange,
     pub ready: OwnedFd,
     import_feedback: Arc<ImportFeedback>,
     gpu_uses: Mutex<usize>,
@@ -39,6 +50,7 @@ impl Frame {
     pub fn new(buffer: Arc<Buffer>, ready: OwnedFd, import_feedback: Arc<ImportFeedback>) -> Self {
         Self {
             buffer,
+            range: VideoRange::Sdr,
             ready,
             import_feedback,
             gpu_uses: Mutex::new(0),
@@ -92,7 +104,11 @@ impl GpuUse {
 
 impl Drop for GpuUse {
     fn drop(&mut self) {
-        let mut uses = self.0.gpu_uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut uses = self
+            .0
+            .gpu_uses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         *uses -= 1;
         if *uses == 0 {
             self.0.idle.notify_all();
@@ -108,6 +124,7 @@ mod tests {
     fn frames_report_only_the_first_import_failure_to_their_pool() {
         let fd = || std::fs::File::open("/dev/null").unwrap().into();
         let buffer = Arc::new(Buffer {
+            ten_bit: false,
             fd: fd(),
             width: 1,
             height: 1,
@@ -133,6 +150,7 @@ mod tests {
     fn screenshot_excludes_gpu_copy_until_readback_finishes() {
         let fd = || std::fs::File::open("/dev/null").unwrap().into();
         let buffer = Arc::new(Buffer {
+            ten_bit: false,
             fd: fd(),
             width: 1,
             height: 1,

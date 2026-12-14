@@ -16,7 +16,9 @@ use objc2_core_video::{
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 #[cfg(target_os = "macos")]
-use objc2_core_video::{CVPixelBuffer, kCVPixelFormatType_32BGRA};
+use objc2_core_video::{
+    CVPixelBuffer, kCVPixelFormatType_32BGRA, kCVPixelFormatType_ARGB2101010LEPacked,
+};
 use objc2_foundation::{NSRange, NSString};
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::MTLBlitCommandEncoder;
@@ -133,6 +135,7 @@ pub fn has_hdr_video(scene: &Scene) -> bool {
     scene.surfaces.iter().any(|surface| {
         surface.video_frame.as_ref().is_some_and(|frame| {
             frame.sdr_to_hdr()
+                || frame.packed_pq()
                 || frame
                     .yuv()
                     .is_some_and(|yuv| yuv.color.transfer == Transfer::Pq)
@@ -1465,7 +1468,9 @@ impl MetalRenderer {
 
             let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
             #[cfg(target_os = "macos")]
-            if pixel_format == kCVPixelFormatType_32BGRA {
+            if pixel_format == kCVPixelFormatType_32BGRA
+                || pixel_format == kCVPixelFormatType_ARGB2101010LEPacked
+            {
                 let (texture, metal) = match Self::import_bgra_surface(&cache, image_buffer) {
                     Ok(texture) => texture,
                     Err(error) => {
@@ -1478,7 +1483,22 @@ impl MetalRenderer {
                 };
                 command_encoder
                     .setRenderPipelineState(&self.pipelines().bgra_surfaces_pipeline_state);
+                let headroom = self.edr_target().map_or(0., |edr| edr.headroom);
+                let packed = pixel_format == kCVPixelFormatType_ARGB2101010LEPacked;
+                let expand = surface
+                    .video_frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.sdr_to_hdr());
+                let params = [
+                    if packed { 1.0_f32 } else { 0. },
+                    if expand || packed { headroom } else { 0. },
+                ];
                 unsafe {
+                    command_encoder.setFragmentBytes_length_atIndex(
+                        ptr::NonNull::from_ref(&params).cast(),
+                        mem::size_of_val(&params),
+                        SurfaceInputIndex::Color as usize,
+                    );
                     command_encoder.setVertexBytes_length_atIndex(
                         ptr::NonNull::from(&texture_size).cast(),
                         mem::size_of_val(&texture_size),
@@ -1791,7 +1811,12 @@ impl MetalRenderer {
                 cache,
                 image,
                 None,
-                MTLPixelFormat::BGRA8Unorm,
+                if CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_ARGB2101010LEPacked
+                {
+                    MTLPixelFormat::BGR10A2Unorm
+                } else {
+                    MTLPixelFormat::BGRA8Unorm
+                },
                 CVPixelBufferGetWidth(image),
                 CVPixelBufferGetHeight(image),
                 0,
@@ -2513,6 +2538,65 @@ mod tests {
             );
         }
         Ok(pixels)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packed_video_retains_hdr_highlights_after_shader_processing() -> Result<()> {
+        use objc2_core_video::{CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow};
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        for (format, white) in [
+            (kCVPixelFormatType_ARGB2101010LEPacked, 769_u32 * 0x100401),
+            (kCVPixelFormatType_32BGRA, u32::MAX),
+        ] {
+            let attrs = CFDictionary::from_slices(
+                &[unsafe { kCVPixelBufferIOSurfacePropertiesKey }],
+                &[&*CFDictionary::<CFType, CFType>::empty()],
+            );
+            let mut raw = ptr::null_mut();
+            let buffer = unsafe {
+                assert_eq!(
+                    CVPixelBufferCreate(
+                        None,
+                        16,
+                        16,
+                        format,
+                        Some(attrs.as_opaque()),
+                        ptr::NonNull::from(&mut raw)
+                    ),
+                    kCVReturnSuccess
+                );
+                let buffer = CFRetained::from_raw(ptr::NonNull::new(raw).unwrap());
+                let flags = CVPixelBufferLockFlags::empty();
+                assert_eq!(
+                    CVPixelBufferLockBaseAddress(&buffer, flags),
+                    kCVReturnSuccess
+                );
+                let base = CVPixelBufferGetBaseAddress(&buffer).cast::<u8>();
+                for y in 0..16 {
+                    let row = base
+                        .add(y * CVPixelBufferGetBytesPerRow(&buffer))
+                        .cast::<u32>();
+                    for x in 0..16 {
+                        row.add(x).write(white);
+                    }
+                }
+                assert_eq!(
+                    CVPixelBufferUnlockBaseAddress(&buffer, flags),
+                    kCVReturnSuccess
+                );
+                buffer
+            };
+            let mut scene = video_scene(Transfer::Srgb, Primaries::Bt709, Planes::EightBit);
+            let frame = video_frame::macos::Frame::new(buffer.clone(), Arc::default());
+            frame.set_sdr_to_hdr(true);
+            scene.surfaces[0].video_frame = Some(Arc::new(frame));
+            scene.surfaces[0].image_buffer = buffer;
+            let pixels = edr_pixels(&mut renderer, &scene, 2.)?;
+            assert!((pixels[8 * 16][0].to_f32() - 2.).abs() < 0.02);
+            assert!((pixels[0][0].to_f32() - 0.216).abs() < 0.005);
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]

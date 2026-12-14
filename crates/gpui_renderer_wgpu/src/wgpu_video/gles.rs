@@ -221,7 +221,10 @@ impl EglInterop {
                 destroy_sync: load!("eglDestroySyncKHR"),
                 bind_image: load!("glEGLImageTargetTexture2DOES"),
             },
-            Target { render_node },
+            Target {
+                render_node,
+                hdr: false,
+            },
         ))
     }
 

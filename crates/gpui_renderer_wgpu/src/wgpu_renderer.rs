@@ -67,7 +67,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    output_encoding: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -213,6 +213,7 @@ struct CachedTextureBindGroup {
 
 struct WgpuRendererCore {
     resources: WgpuResources,
+    output_encoding: u32,
     atlas: Arc<WgpuAtlas>,
     gamma_offset: u64,
     instance_data_capacity: u64,
@@ -258,6 +259,10 @@ pub struct WgpuRenderer {
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
+    #[cfg(target_os = "linux")]
+    sdr_format: wgpu::TextureFormat,
+    #[cfg(target_os = "linux")]
+    hdr_format: Option<(wgpu::TextureFormat, wgpu::SurfaceColorSpace)>,
     transparent: bool,
     #[allow(dead_code)]
     preferred_present_mode: Option<wgpu::PresentMode>,
@@ -511,11 +516,39 @@ impl WgpuRenderer {
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
+        #[cfg(target_os = "linux")]
+        let hdr_format = {
+            use wgpu::{
+                SurfaceColorSpace as Space, SurfaceColorSpaces as Spaces, TextureFormat as Format,
+            };
+            let caps = surface.get_capabilities(&context.adapter);
+            let hdr = if context.adapter.get_info().backend != wgpu::Backend::Vulkan {
+                None
+            } else if caps
+                .color_spaces(Format::Rgba16Float)
+                .contains(Spaces::EXTENDED_SRGB_LINEAR)
+            {
+                Some((Format::Rgba16Float, Space::ExtendedSrgbLinear))
+            } else if caps
+                .color_spaces(Format::Rgb10a2Unorm)
+                .contains(Spaces::BT2100_PQ)
+            {
+                Some((Format::Rgb10a2Unorm, Space::Bt2100Pq))
+            } else {
+                None
+            };
+            atlas.set_hdr_surface(hdr.is_some());
+            hdr
+        };
 
         Ok(Self {
             context: gpu_context,
             compositor_gpu,
             state: RendererState::Ready { surface, core },
+            #[cfg(target_os = "linux")]
+            sdr_format: surface_format,
+            #[cfg(target_os = "linux")]
+            hdr_format,
             surface_config,
             transparent: config.transparent,
             preferred_present_mode: config.preferred_present_mode,
@@ -1138,6 +1171,29 @@ impl WgpuRenderer {
             self.failed_frame_count = 0;
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(hdr) = self.hdr_format {
+            let requested = scene.polychrome_sprites.iter().any(|sprite| {
+                sprite.tile.texture_id.kind == gpui::AtlasTextureKind::Video
+                    && sprite.tile.tile_id.0 != 0
+            });
+            let (format, space) = if requested {
+                hdr
+            } else {
+                (self.sdr_format, wgpu::SurfaceColorSpace::Auto)
+            };
+            if self.surface_config.color_space != space {
+                self.surface_config.color_space = space;
+                self.surface_config.format = format;
+                core.output_encoding = match space {
+                    wgpu::SurfaceColorSpace::ExtendedSrgbLinear => 1,
+                    wgpu::SurfaceColorSpace::Bt2100Pq => 2,
+                    _ => 0,
+                };
+                core.rebuild_pipelines(format, self.surface_config.alpha_mode);
+                surface.configure(&core.resources.device, &self.surface_config);
+            }
+        }
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -1286,6 +1342,7 @@ impl WgpuRendererCore {
         let max_texture_size = device.limits().max_texture_dimension_2d;
 
         Self {
+            output_encoding: 0,
             resources: WgpuResources {
                 device,
                 queue,
@@ -1413,7 +1470,7 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            output_encoding: self.output_encoding,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,

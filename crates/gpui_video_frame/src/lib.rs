@@ -10,6 +10,20 @@ use image::RgbaImage;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoRange {
+    #[default]
+    Sdr,
+    Pq,
+    Expand,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Presentation {
+    pub range: VideoRange,
+    pub sharpen: bool,
+}
+
 #[derive(Clone)]
 pub enum Target {
     #[cfg(target_os = "linux")]
@@ -84,4 +98,12 @@ impl BgraImage {
         }
         self.0
     }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod yuv;
+
+pub fn pq_to_bgra(rgb: [f32; 3]) -> [u8; 4] {
+    let [r, g, b] = yuv::HdrToSdr::default().map(rgb).map(yuv::quantize);
+    [b, g, r, 255]
 }

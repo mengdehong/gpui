@@ -1,5 +1,7 @@
 use etagere::AtlasAllocator;
 use parking_lot::Mutex;
+use std::sync::{Arc, atomic::AtomicBool};
+use video_frame::{Presentation, VideoRange};
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -34,6 +36,7 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
 }
 
 pub(crate) struct DirectXAtlas {
+    pub(crate) hdr: Arc<AtomicBool>,
     state: Mutex<AtlasState<DirectXAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
@@ -47,6 +50,7 @@ struct DirectXAtlasTextures {
 }
 
 struct DirectXAtlasTexture {
+    presentation: Presentation,
     id: AtlasTextureId,
     dedicated: bool,
     is_image: bool,
@@ -69,6 +73,7 @@ impl DirectXAtlas {
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
+            hdr: Arc::default(),
             state: Mutex::new(state),
             glyphs_invalidated,
         }
@@ -85,6 +90,29 @@ impl DirectXAtlas {
         let lock = self.state.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
+    }
+
+    pub(crate) fn video_flags(&self, id: AtlasTextureId) -> u32 {
+        let state = self.state.lock();
+        let Some(texture) = state.backend.texture(id) else {
+            return 0;
+        };
+        let range = match texture.presentation.range {
+            VideoRange::Sdr => 0,
+            VideoRange::Pq => 1,
+            VideoRange::Expand => 2,
+        };
+        range | (u32::from(texture.presentation.sharpen) << 2)
+    }
+
+    pub(crate) fn needs_hdr(&self, sprites: &[gpui::PolychromeSprite]) -> bool {
+        let state = self.state.lock();
+        sprites.iter().any(|sprite| {
+            state
+                .backend
+                .texture(sprite.tile.texture_id)
+                .is_some_and(|texture| texture.presentation.range != VideoRange::Sdr)
+        })
     }
 
     pub(crate) fn handle_device_lost(
@@ -132,7 +160,10 @@ impl PlatformAtlas for DirectXAtlas {
     fn video_target(&self) -> Option<video_frame::Target> {
         let lock = self.state.lock();
         Some(video_frame::Target::D3d11(
-            video_frame::windows::Target::new(lock.backend.device.clone()),
+            video_frame::windows::Target::with_hdr_support(
+                lock.backend.device.clone(),
+                self.hdr.clone(),
+            ),
         ))
     }
 
@@ -147,15 +178,25 @@ impl PlatformAtlas for DirectXAtlas {
             .get_or_insert_with_backend(key, |backend, key| {
                 anyhow::ensure!(key.texture_kind() == AtlasTextureKind::Polychrome);
                 let [width, height] = frame.size();
+                let size = Size {
+                    width: DevicePixels(width.try_into()?),
+                    height: DevicePixels(height.try_into()?),
+                };
+                anyhow::ensure!(
+                    width != 0
+                        && height != 0
+                        && size.width <= MAX_ATLAS_SIZE.width
+                        && size.height <= MAX_ATLAS_SIZE.height
+                );
                 let tile = backend
-                    .allocate(
-                        Size {
-                            width: DevicePixels(width.try_into()?),
-                            height: DevicePixels(height.try_into()?),
-                        },
+                    .push_texture(
+                        size,
                         AtlasTextureKind::Polychrome,
                         true,
+                        true,
+                        frame.presentation,
                     )
+                    .and_then(|texture| texture.allocate(size))
                     .ok_or_else(|| anyhow::anyhow!("failed to allocate video atlas tile"))?;
                 let copied = backend
                     .texture(tile.texture_id)
@@ -260,7 +301,13 @@ impl DirectXAtlasTextures {
             }
         }
 
-        let texture = self.push_texture(size, texture_kind, dedicated, is_image)?;
+        let texture = self.push_texture(
+            size,
+            texture_kind,
+            dedicated,
+            is_image,
+            Presentation::default(),
+        )?;
         texture.allocate(size)
     }
 
@@ -270,6 +317,7 @@ impl DirectXAtlasTextures {
         kind: AtlasTextureKind,
         dedicated: bool,
         is_image: bool,
+        presentation: Presentation,
     ) -> Option<&mut DirectXAtlasTexture> {
         let size = if dedicated {
             min_size.min(&MAX_ATLAS_SIZE)
@@ -286,7 +334,11 @@ impl DirectXAtlasTextures {
                 bytes_per_pixel = 1;
             }
             AtlasTextureKind::Polychrome => {
-                pixel_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                pixel_format = if presentation.range == VideoRange::Pq {
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM
+                } else {
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                };
                 bind_flag = D3D11_BIND_SHADER_RESOURCE;
                 bytes_per_pixel = 4;
             }
@@ -338,6 +390,7 @@ impl DirectXAtlasTextures {
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel as usize);
         let atlas_texture = DirectXAtlasTexture {
+            presentation,
             id: AtlasTextureId {
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
                 kind,

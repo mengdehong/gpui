@@ -88,7 +88,11 @@ impl Yuv {
         };
         let (y_min, y_span, chroma_neutral, chroma_span) = match self.color.range {
             Range::Limited => {
-                let scale = if self.planes == Planes::EightBit { 1. } else { 4. };
+                let scale = if self.planes == Planes::EightBit {
+                    1.
+                } else {
+                    4.
+                };
                 (16. * scale, 219. * scale, 128. * scale, 224. * scale)
             }
             Range::Full => (0., code_max, (code_max + 1.) / 2., code_max),
@@ -110,6 +114,12 @@ pub const HDR_LUT_EDGE: usize = 65;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HdrToSdr(u16);
+
+impl Default for HdrToSdr {
+    fn default() -> Self {
+        Self(1000)
+    }
+}
 
 impl HdrToSdr {
     pub fn new(hdr: Hdr10) -> Self {
@@ -173,7 +183,8 @@ impl HdrToSdr {
             0.
         };
         let blend = 0.9 * (((peak - 0.18).max(1e-6) / peak.max(1.)) / 0.9).powf(0.2);
-        let [r, g, b] = values.map(|(signal, mapped)| signal * scale * (1. - blend) + mapped * blend);
+        let [r, g, b] =
+            values.map(|(signal, mapped)| signal * scale * (1. - blend) + mapped * blend);
         let mut rgb = [
             1.660491 * r - 0.587641 * g - 0.072850 * b,
             -0.12455 * r + 1.1329 * g - 0.008349 * b,

@@ -4,10 +4,10 @@ mod vulkan;
 use self::gles::GlesVideo;
 use self::vulkan::VulkanVideo;
 use anyhow::{Context as _, Result, ensure};
-use gpui_util::collections::FxHashMap;
 use gpui::{
     AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, Point, Size, TileId,
 };
+use gpui_util::collections::FxHashMap;
 use std::{
     collections::VecDeque,
     sync::{
@@ -26,6 +26,7 @@ const IDLE_TEXTURE_LIMIT: usize = 2;
 
 pub(crate) struct VideoAtlas {
     backend: VideoBackend,
+    pub(crate) hdr_surface: bool,
     textures: FxHashMap<u32, VideoTile>,
     idle_textures: Vec<VideoTexture>,
     next_id: u32,
@@ -67,6 +68,7 @@ impl VideoAtlas {
         };
         Some(Self {
             backend,
+            hdr_surface: false,
             textures: FxHashMap::default(),
             idle_textures: Vec::new(),
             next_id: 0,
@@ -76,7 +78,11 @@ impl VideoAtlas {
 
     pub(crate) fn target(&self) -> Target {
         match &self.backend {
-            VideoBackend::Vulkan(backend) => backend.target(),
+            VideoBackend::Vulkan(backend) => {
+                let mut target = backend.target();
+                target.hdr &= self.hdr_surface;
+                target
+            }
             VideoBackend::Gles(backend) => backend.target(),
         }
     }
@@ -93,8 +99,9 @@ impl VideoAtlas {
 
     pub(crate) fn texture_bytes(&self, id: AtlasTextureId) -> usize {
         match self.textures.get(&id.index) {
-            Some(VideoTile::Shared { frame, .. }) => (frame.buffer.stride as usize)
-                .saturating_mul(frame.buffer.height as usize),
+            Some(VideoTile::Shared { frame, .. }) => {
+                (frame.buffer.stride as usize).saturating_mul(frame.buffer.height as usize)
+            }
             Some(VideoTile::Copied(texture)) => {
                 let size = texture.texture.size();
                 (size.width as usize)
@@ -145,6 +152,12 @@ impl VideoAtlas {
         queue: &wgpu::Queue,
         frame: Arc<Frame>,
     ) -> Result<Option<AtlasTile>> {
+        let range = frame.range;
+        let format = if frame.buffer.ten_bit {
+            wgpu::TextureFormat::Rgb10a2Unorm
+        } else {
+            FORMAT
+        };
         let extent = video_texture_extent(&frame.buffer);
         let limit = device.limits().max_texture_dimension_2d;
         ensure!(
@@ -165,14 +178,13 @@ impl VideoAtlas {
                 let Some(gpu_use) = frame.try_gpu_use() else {
                     return Ok(None);
                 };
-                let mut destination = if let Some(index) = self
-                    .idle_textures
-                    .iter()
-                    .position(|texture| texture.texture.size() == extent)
-                {
+                let mut destination = if let Some(index) =
+                    self.idle_textures.iter().position(|texture| {
+                        texture.texture.size() == extent && texture.texture.format() == format
+                    }) {
                     self.idle_textures.swap_remove(index)
                 } else {
-                    VideoTexture::new(device, extent)
+                    VideoTexture::new(device, extent, format)
                 };
                 backend.copy_frame(device, queue, &destination, gpu_use, completions)?;
                 destination.initialized = true;
@@ -191,7 +203,11 @@ impl VideoAtlas {
                 index,
                 kind: AtlasTextureKind::Video,
             },
-            tile_id: TileId(0),
+            tile_id: TileId(match range {
+                video_frame::VideoRange::Sdr => 0,
+                video_frame::VideoRange::Pq => 1,
+                video_frame::VideoRange::Expand => 2,
+            }),
             padding: 0,
             bounds: Bounds {
                 origin: Point::default(),
@@ -280,14 +296,14 @@ impl<T: Clone> VideoImports<T> {
 }
 
 impl VideoTexture {
-    fn new(device: &wgpu::Device, size: wgpu::Extent3d) -> Self {
+    fn new(device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::TextureFormat) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("video frame"),
             size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
