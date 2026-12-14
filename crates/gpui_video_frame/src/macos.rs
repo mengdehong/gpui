@@ -2,7 +2,13 @@ mod yuv;
 
 pub use yuv::{Color, HDR_LUT_EDGE, Hdr10, HdrToSdr, Matrix, Planes, Primaries, Range, Transfer, Yuv};
 
-use std::{slice, sync::Arc};
+use std::{
+    slice,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{
@@ -20,6 +26,7 @@ pub struct Frame {
     image_buffer: CFRetained<CVPixelBuffer>,
     feedback: Arc<ImportFeedback>,
     yuv: Option<Yuv>,
+    sdr_to_hdr: AtomicBool,
 }
 
 unsafe impl Send for Frame {}
@@ -27,7 +34,7 @@ unsafe impl Sync for Frame {}
 
 impl Frame {
     pub fn new(image_buffer: CFRetained<CVPixelBuffer>, feedback: Arc<ImportFeedback>) -> Self {
-        Self { image_buffer, feedback, yuv: None }
+        Self { image_buffer, feedback, yuv: None, sdr_to_hdr: AtomicBool::new(false) }
     }
 
     pub fn new_yuv(
@@ -65,7 +72,22 @@ impl Frame {
             return None;
         }
         let yuv = Yuv { color, pts, generation, planes };
-        Some(Self { image_buffer, feedback, yuv: Some(yuv) })
+        Some(Self {
+            image_buffer,
+            feedback,
+            yuv: Some(yuv),
+            sdr_to_hdr: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set_sdr_to_hdr(&self, enabled: bool) {
+        if self.yuv.is_some_and(|yuv| yuv.color.transfer != Transfer::Pq) {
+            self.sdr_to_hdr.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    pub fn sdr_to_hdr(&self) -> bool {
+        self.sdr_to_hdr.load(Ordering::Relaxed)
     }
 
     pub fn yuv(&self) -> Option<Yuv> {

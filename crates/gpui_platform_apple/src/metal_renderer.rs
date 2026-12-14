@@ -43,7 +43,7 @@ use objc2_metal::{MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 #[cfg(target_os = "macos")]
-use video_frame::macos::{HDR_LUT_EDGE, HdrToSdr, Planes, Transfer, Yuv};
+use video_frame::macos::{HDR_LUT_EDGE, HdrToSdr, Planes, Primaries, Transfer, Yuv};
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
@@ -131,11 +131,12 @@ impl InstanceBufferPool {
 #[cfg(target_os = "macos")]
 pub fn has_hdr_video(scene: &Scene) -> bool {
     scene.surfaces.iter().any(|surface| {
-        surface
-            .video_frame
-            .as_ref()
-            .and_then(|frame| frame.yuv())
-            .is_some_and(|yuv| yuv.color.transfer == Transfer::Pq)
+        surface.video_frame.as_ref().is_some_and(|frame| {
+            frame.sdr_to_hdr()
+                || frame
+                    .yuv()
+                    .is_some_and(|yuv| yuv.color.transfer == Transfer::Pq)
+        })
     })
 }
 
@@ -650,7 +651,7 @@ impl MetalRenderer {
     }
 
     #[cfg(target_os = "macos")]
-    /// Draws PQ video using the current display headroom. Pass None for an SDR
+    /// Draws EDR video using the current display headroom. Pass None for an SDR
     /// display, and Some(1.0) while an EDR display is still gaining headroom.
     pub fn draw_with_edr(&mut self, scene: &Scene, headroom: Option<f32>) {
         self.draw_layer(scene, headroom.filter(|_| has_hdr_video(scene)));
@@ -1505,7 +1506,7 @@ impl MetalRenderer {
             {
                 let result = self.draw_yuv_surface(
                     &cache,
-                    image_buffer,
+                    frame,
                     texture_size,
                     yuv,
                     command_encoder,
@@ -1597,12 +1598,13 @@ impl MetalRenderer {
     fn draw_yuv_surface(
         &mut self,
         cache: &CVMetalTextureCache,
-        image: &CVPixelBuffer,
+        frame: &video_frame::macos::Frame,
         texture_size: Size<DevicePixels>,
         yuv: Yuv,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         instance: usize,
     ) -> Result<[CFRetained<CVMetalTexture>; 2]> {
+        let image: &CVPixelBuffer = frame.image_buffer();
         let formats = match yuv.planes {
             Planes::EightBit => [MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm],
             Planes::TenBit => [MTLPixelFormat::R16Unorm, MTLPixelFormat::RG16Unorm],
@@ -1635,15 +1637,27 @@ impl MetalRenderer {
             CVMetalTextureGetTexture(&textures[1]).context("retrieving chroma texture")?,
         ];
         let hdr = yuv.color.transfer == Transfer::Pq;
-        let edr = self.edr_target().filter(|_| hdr);
-        let (scale, limit) = if let Some(edr) = edr {
+        let edr = self.edr_target();
+        let (scale, limit) = if hdr && let Some(edr) = edr {
             let peak = [yuv.color.hdr.max_cll, yuv.color.hdr.max_luma]
                 .into_iter()
                 .find(|v| v.is_finite() && *v > 0.)
                 .unwrap_or(10_000.);
             (peak.clamp(203., 10_000.) / 203., edr.headroom)
-        } else {
+        } else if hdr {
             ((HDR_LUT_EDGE - 1) as f32, HDR_LUT_EDGE as f32)
+        } else if let Some(edr) = edr
+            && frame.sdr_to_hdr()
+        {
+            let gamma = match yuv.color.transfer {
+                Transfer::Bt1886 => 2.4,
+                Transfer::Gamma22 => 2.2,
+                Transfer::Srgb => 0.,
+                Transfer::Pq => unreachable!(),
+            };
+            (gamma, edr.headroom.min(2.))
+        } else {
+            (0., 0.)
         };
         let needs_lut = hdr && edr.is_none();
         if needs_lut {
@@ -1658,6 +1672,19 @@ impl MetalRenderer {
         }
         let [red, green, blue] = yuv.conversion();
         let [dx, dy] = yuv.color.chroma_offset;
+        let [r, g, b] = match yuv.color.primaries {
+            Primaries::Bt601_525 => [
+                [0.7758929, 0.0483696, 0.01586, 0.],
+                [0.2127372, 0.9353999, 0.0667994, 0.],
+                [0.0113699, 0.0162305, 0.9173406, 0.],
+            ],
+            Primaries::Bt601_625 => [
+                [0.8586858, 0.0346562, 0.017835, 0.],
+                [0.1413142, 0.9653438, 0.0823832, 0.],
+                [0., 0., 0.8997818, 0.],
+            ],
+            Primaries::Bt709 | Primaries::Bt2020 => [[0.; 4]; 3],
+        };
         let uniforms = [
             red,
             green,
@@ -1668,6 +1695,9 @@ impl MetalRenderer {
                 scale,
                 limit,
             ],
+            r,
+            g,
+            b,
         ];
         encoder.setRenderPipelineState(&self.pipelines().yuv_pipeline_states[usize::from(hdr)]);
         unsafe {
@@ -2289,9 +2319,9 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn pq_scene() -> Scene {
+    fn video_scene(transfer: Transfer, primaries: Primaries, planes: Planes) -> Scene {
         use objc2_core_video::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
-        use video_frame::macos::{Color, Frame, Hdr10, Matrix, Primaries, Range};
+        use video_frame::macos::{Color, Frame, Hdr10, Matrix, Range};
 
         // SAFETY: CoreVideo exports the key for the lifetime of the process.
         let attrs = CFDictionary::from_slices(
@@ -2305,7 +2335,12 @@ mod tests {
                 None,
                 16,
                 16,
-                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                match planes {
+                    Planes::EightBit => {
+                        objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    }
+                    Planes::TenBit => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                },
                 Some(attrs.as_opaque()),
                 ptr::NonNull::from(&mut buffer),
             )
@@ -2314,7 +2349,7 @@ mod tests {
         // SAFETY: The successful create returns an owned buffer.
         let buffer = unsafe { CFRetained::from_raw(ptr::NonNull::new(buffer).unwrap()) };
         let flags = CVPixelBufferLockFlags::empty();
-        // SAFETY: The buffer is locked exclusively while filling its two 16-bit planes.
+        // SAFETY: The buffer is locked exclusively while filling its two planes.
         unsafe {
             assert_eq!(
                 CVPixelBufferLockBaseAddress(&buffer, flags),
@@ -2324,15 +2359,20 @@ mod tests {
                 let base = CVPixelBufferGetBaseAddressOfPlane(&buffer, plane).cast::<u8>();
                 let stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, plane);
                 for row in 0..CVPixelBufferGetHeightOfPlane(&buffer, plane) {
-                    let pixels =
-                        slice::from_raw_parts_mut(base.add(row * stride).cast::<u16>(), 16);
-                    for (x, sample) in pixels.iter_mut().enumerate() {
-                        let code = if plane == 0 {
-                            [64, 509, 573, 723][x / 4]
-                        } else {
-                            512
-                        };
-                        *sample = code << 6;
+                    let codes = if plane == 1 {
+                        [512; 4]
+                    } else if transfer == Transfer::Pq {
+                        [64, 509, 573, 723]
+                    } else {
+                        [64, 504, 808, 940]
+                    };
+                    for x in 0..16 {
+                        let code: u16 = codes[x / 4];
+                        let line = base.add(row * stride);
+                        match planes {
+                            Planes::EightBit => *line.add(x) = (code >> 2) as u8,
+                            Planes::TenBit => *line.cast::<u16>().add(x) = code << 6,
+                        }
                     }
                 }
             }
@@ -2342,9 +2382,13 @@ mod tests {
             );
         }
         let color = Color {
-            primaries: Primaries::Bt2020,
-            matrix: Matrix::Bt2020,
-            transfer: Transfer::Pq,
+            primaries,
+            matrix: if transfer == Transfer::Pq {
+                Matrix::Bt2020
+            } else {
+                Matrix::Bt709
+            },
+            transfer,
             range: Range::Limited,
             chroma_offset: [-0.5, 0.],
             hdr: Hdr10 {
@@ -2386,7 +2430,10 @@ mod tests {
     fn pq_video_uses_an_extended_drawable_and_restores_sdr() -> Result<()> {
         let mut renderer = MetalRenderer::new(Default::default(), false, true)?;
         renderer.update_drawable_size(size(DevicePixels(16), DevicePixels(16)));
-        let scene = pq_scene();
+        let scene = video_scene(Transfer::Pq, Primaries::Bt2020, Planes::TenBit);
+        let frame = scene.surfaces[0].video_frame.as_ref().unwrap();
+        frame.set_sdr_to_hdr(true);
+        assert!(!frame.sdr_to_hdr());
         let original = renderer.layer().unwrap().colorspace().unwrap();
         renderer.draw_with_edr(&scene, Some(4.));
         let layer = renderer.layer().unwrap();
@@ -2411,14 +2458,16 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn pq_highlights_follow_headroom_while_ui_and_capture_stay_sdr() -> Result<()> {
+    fn edr_pixels(
+        renderer: &mut MetalRenderer,
+        scene: &Scene,
+        headroom: f32,
+    ) -> Result<[[half::f16; 4]; 256]> {
         use half::f16;
 
-        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
         let viewport = size(DevicePixels(16), DevicePixels(16));
         renderer.update_drawable_size(viewport);
-        let scene = pq_scene();
+        renderer.draw_with_edr(scene, Some(headroom));
         let descriptor = MTLTextureDescriptor::new();
         // SAFETY: Both dimensions are nonzero and match the scene.
         unsafe {
@@ -2436,35 +2485,88 @@ mod tests {
             .device
             .newTextureWithDescriptor(&descriptor)
             .unwrap();
+        let command = renderer.render_frame(scene, &texture, viewport)?;
+        if !renderer.is_apple_gpu {
+            let blit = command.blitCommandEncoder().unwrap();
+            blit.synchronizeResource(ProtocolObject::from_ref(&*texture));
+            blit.endEncoding();
+        }
+        command.commit();
+        command.waitUntilCompleted();
+        assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
+        let mut pixels = [[f16::ZERO; 4]; 16 * 16];
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width: 16,
+                height: 16,
+                depth: 1,
+            },
+        };
+        // SAFETY: This completed RGBA16Float texture fits 16 rows of 16 half4 pixels.
+        unsafe {
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                ptr::NonNull::from(&mut pixels).cast(),
+                16 * 8,
+                region,
+                0,
+            );
+        }
+        Ok(pixels)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sdr_expansion_is_opt_in_and_only_lifts_highlights() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        for (transfer, primaries, planes, gray) in [
+            (Transfer::Bt1886, Primaries::Bt709, Planes::EightBit, 0.192),
+            (
+                Transfer::Srgb,
+                Primaries::Bt601_525,
+                Planes::EightBit,
+                0.216,
+            ),
+            (
+                Transfer::Gamma22,
+                Primaries::Bt601_625,
+                Planes::TenBit,
+                0.220,
+            ),
+        ] {
+            let scene = video_scene(transfer, primaries, planes);
+            let frame = scene.surfaces[0].video_frame.as_ref().unwrap();
+            assert!(!has_hdr_video(&scene));
+            frame.set_sdr_to_hdr(true);
+            assert!(has_hdr_video(&scene));
+            for headroom in [1., 1.5, 2., 4.] {
+                let pixels = edr_pixels(&mut renderer, &scene, headroom)?;
+                let sample = |x: usize| pixels[8 * 16 + x][0].to_f32();
+                assert!(sample(1).abs() < 0.002);
+                assert!((sample(5) - gray).abs() < 0.006);
+                assert!(sample(9) > 0.65 && sample(9) < sample(13));
+                assert!((sample(13) - headroom.min(2.)).abs() < 0.012);
+                assert!((pixels[0][0].to_f32() - 0.216).abs() < 0.005);
+                assert!(renderer.layer().unwrap().wantsExtendedDynamicRangeContent());
+                let capture = renderer.render_to_image(&scene)?;
+                assert!(capture[(5, 8)][0].abs_diff(128) <= 1);
+            }
+            renderer.draw_with_edr(&scene, None);
+            assert!(!renderer.layer().unwrap().wantsExtendedDynamicRangeContent());
+            frame.set_sdr_to_hdr(false);
+            renderer.draw_with_edr(&scene, Some(2.));
+            assert!(!renderer.layer().unwrap().wantsExtendedDynamicRangeContent());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pq_highlights_follow_headroom_while_ui_and_capture_stay_sdr() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let scene = video_scene(Transfer::Pq, Primaries::Bt2020, Planes::TenBit);
         for headroom in [4., 2., 1., 4.] {
-            renderer.draw_with_edr(&scene, Some(headroom));
-            let command = renderer.render_frame(&scene, &texture, viewport)?;
-            if !renderer.is_apple_gpu {
-                let blit = command.blitCommandEncoder().unwrap();
-                blit.synchronizeResource(ProtocolObject::from_ref(&*texture));
-                blit.endEncoding();
-            }
-            command.commit();
-            command.waitUntilCompleted();
-            assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
-            let mut pixels = [[f16::ZERO; 4]; 16 * 16];
-            let region = MTLRegion {
-                origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                size: MTLSize {
-                    width: 16,
-                    height: 16,
-                    depth: 1,
-                },
-            };
-            // SAFETY: This completed RGBA16Float texture fits 16 rows of 16 half4 pixels.
-            unsafe {
-                texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                    ptr::NonNull::from(&mut pixels).cast(),
-                    16 * 8,
-                    region,
-                    0,
-                );
-            }
+            let pixels = edr_pixels(&mut renderer, &scene, headroom)?;
             let luma = |x: usize| pixels[8 * 16 + x][0].to_f32();
             assert!(luma(1) < 0.001);
             assert!((luma(5) - 100. / 203.).abs() < 0.01);

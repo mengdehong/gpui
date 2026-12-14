@@ -5,16 +5,21 @@ using namespace metal;
 
 constant uint output_space [[function_constant(0)]];
 
+float3 decode_srgb(float3 rgb) {
+  return select(pow((rgb + 0.055f) / 1.055f, float3(2.4f)),
+                rgb / 12.92f, rgb <= 0.04045f);
+}
+
+float3 srgb_to_p3(float3 rgb) {
+  return float3x3(float3(0.822462f, 0.033194f, 0.017083f),
+                  float3(0.177538f, 0.966806f, 0.072397f),
+                  float3(0.000000f, 0.000000f, 0.910520f)) * rgb;
+}
+
 float4 sdr_output(float4 color) {
   if (output_space == 0u) return color;
-  float3 rgb = saturate(color.rgb);
-  rgb = select(pow((rgb + 0.055f) / 1.055f, float3(2.4f)),
-               rgb / 12.92f, rgb <= 0.04045f);
-  if (output_space == 1u) {
-    rgb = float3x3(float3(0.822462f, 0.033194f, 0.017083f),
-                   float3(0.177538f, 0.966806f, 0.072397f),
-                   float3(0.000000f, 0.000000f, 0.910520f)) * rgb;
-  }
+  float3 rgb = decode_srgb(saturate(color.rgb));
+  if (output_space == 1u) rgb = srgb_to_p3(rgb);
   return float4(rgb, color.a);
 }
 
@@ -1001,7 +1006,19 @@ fragment half4 video_yuv_fragment(
     texture2d<half> cb_cr_texture [[texture(SurfaceInputIndex_CbCrTexture)]],
     constant float4 *color [[buffer(SurfaceInputIndex_Color)]]) {
   half3 rgb = video_yuv(input.texture_position, y_texture, cb_cr_texture, color);
-  return half4(sdr_output(float4(float3(rgb), 1.0f)));
+  if (output_space == 0u || color[3].w == 0.0f) {
+    return half4(sdr_output(float4(float3(rgb), 1.0f)));
+  }
+  float3 encoded = saturate(float3(rgb));
+  float gamma = color[3].z;
+  float3 linear = gamma == 0.0f ? decode_srgb(encoded) : pow(encoded, float3(gamma));
+  float3 p3 = color[4].x == 0.0f
+      ? srgb_to_p3(linear)
+      : float3x3(color[4].xyz, color[5].xyz, color[6].xyz) * linear;
+  float luminance = dot(p3, float3(0.228975f, 0.691739f, 0.079286f));
+  float highlight = saturate(2.0f * luminance - 1.0f);
+  float gain = 1.0f + (color[3].w - 1.0f) * highlight * highlight;
+  return half4(half3(p3 * gain), 1.0h);
 }
 
 fragment half4 video_edr_fragment(
