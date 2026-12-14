@@ -38,11 +38,20 @@ use gpui::WindowingModes;
 /// headless when it names none, and can switch between those modes later. A headless platform
 /// stays headless.
 pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
-    if headless || std::env::var_os("GPUI_HEADLESS").is_some() {
-        linux_platform(WindowingModes::HEADLESS)
+    current_platform_with_startup(headless, || ()).0
+}
+
+pub fn current_platform_with_startup<T>(
+    headless: bool,
+    after_environment: impl FnOnce() -> T,
+) -> (Rc<dyn gpui::Platform>, T) {
+    let modes = if headless || std::env::var_os("GPUI_HEADLESS").is_some() {
+        WindowingModes::HEADLESS
     } else {
-        linux_platform(WindowingModes::all())
-    }
+        WindowingModes::all()
+    };
+    let (platform, result) = LinuxPlatform::with_startup(modes, after_environment);
+    (Rc::new(platform), result)
 }
 
 /// Returns a platform that may switch among `allowed_modes`.

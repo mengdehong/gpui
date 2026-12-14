@@ -22,6 +22,7 @@ test-support = ["gpui/test-support", "headless-renderer"]
 headless-renderer = ["gpui/headless-renderer", "dep:image"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
+video-frame.workspace = true
 anyhow.workspace = true
 etagere.workspace = true
 gpui.workspace = true

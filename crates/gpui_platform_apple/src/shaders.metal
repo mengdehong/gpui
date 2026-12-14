@@ -3,6 +3,26 @@
 
 using namespace metal;
 
+constant uint output_space [[function_constant(0)]];
+
+float3 decode_srgb(float3 rgb) {
+  return select(pow((rgb + 0.055f) / 1.055f, float3(2.4f)),
+                rgb / 12.92f, rgb <= 0.04045f);
+}
+
+float3 srgb_to_p3(float3 rgb) {
+  return float3x3(float3(0.822462f, 0.033194f, 0.017083f),
+                  float3(0.177538f, 0.966806f, 0.072397f),
+                  float3(0.000000f, 0.000000f, 0.910520f)) * rgb;
+}
+
+float4 sdr_output(float4 color) {
+  if (output_space == 0u) return color;
+  float3 rgb = decode_srgb(saturate(color.rgb));
+  if (output_space == 1u) rgb = srgb_to_p3(rgb);
+  return float4(rgb, color.a);
+}
+
 constant uint SIMPLE_PRIMITIVE_FLAG = 1u << 31;
 
 float4 hsla_to_rgba(Hsla hsla);
@@ -111,7 +131,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
                               [[buffer(QuadInputIndex_Quads)]]) {
   if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-    return input.background.color0;
+    return sdr_output(input.background.color0);
   }
 
   Quad quad = quads[input.quad_id];
@@ -176,7 +196,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   // Fast path for points that must be part of the background
   if (is_within_inner_straight_border && !is_near_rounded_corner) {
-    return background;
+    return sdr_output(background);
   }
 
   // Signed distance of the point to the outside edge of the quad's border
@@ -391,7 +411,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
     color = over(background, border_color);
   }
 
-  return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
+  return sdr_output(color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf)));
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two
@@ -474,7 +494,7 @@ vertex OpaqueQuadFragmentInput opaque_quad_vertex(
 
 fragment float4 opaque_quad_fragment(OpaqueQuadFragmentInput input
                                      [[stage_in]]) {
-  return input.color;
+  return sdr_output(input.color);
 }
 
 struct PreparedBlurredRoundedRect {
@@ -607,7 +627,7 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     alpha *= saturate(0.5 - element_distance);
   }
 
-  return input.color * float4(1., 1., 1., alpha);
+  return sdr_output(input.color * float4(1., 1., 1., alpha));
 }
 
 struct UnderlineFragmentInput {
@@ -641,7 +661,7 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
   const float WAVE_HEIGHT_RATIO = 0.8;
 
   if ((input.underline_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-    return input.color;
+    return sdr_output(input.color);
   }
 
   Underline underline = underlines[input.underline_id];
@@ -662,7 +682,7 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
   float distance_from_bottom_border = distance_in_pixels + half_thickness;
   float alpha = saturate(
       0.5 - max(-distance_from_bottom_border, distance_from_top_border));
-  return input.color * float4(1., 1., 1., alpha);
+  return sdr_output(input.color * float4(1., 1., 1., alpha));
 }
 
 struct MonochromeSpriteFragmentInput {
@@ -708,7 +728,7 @@ fragment float4 monochrome_sprite_fragment(
       atlas_texture.sample(atlas_texture_sampler, input.tile_position);
   float4 color = input.color;
   color.a *= sample.a;
-  return color;
+  return sdr_output(color);
 }
 
 struct PolychromeSpriteFragmentInput {
@@ -755,7 +775,7 @@ fragment float4 polychrome_sprite_fragment(
                                input.tile_texel_centers.zw);
   float4 color = atlas_texture.sample(atlas_texture_sampler, tile_position);
   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-    return float4(color.rgb, color.a * input.opacity);
+    return sdr_output(float4(color.rgb, color.a * input.opacity));
   }
 
   PolychromeSprite sprite = sprites[input.sprite_id];
@@ -768,7 +788,7 @@ fragment float4 polychrome_sprite_fragment(
   float distance =
       quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
   color.a *= input.opacity * saturate(0.5 - distance);
-  return color;
+  return sdr_output(color);
 }
 
 struct PathTileFragmentInput {
@@ -884,7 +904,7 @@ fragment float4 path_tile_fragment(
   float2 center = floor(input.position.xy) + 0.5;
   if (input.background.tag == 0u &&
       (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-    return input.background.color0;
+    return sdr_output(input.background.color0);
   }
   PathTile tile = tiles[input.tile_id];
   PathPaint paint = paints[tile.paint];
@@ -921,7 +941,7 @@ fragment float4 path_tile_fragment(
 
   float4 color = background_color(input.background, paint.color,
                                   paint.bounds, input.position.xy);
-  return float4(color.rgb, color.a * coverage);
+  return sdr_output(float4(color.rgb, color.a * coverage));
 }
 
 struct SurfaceVertexOutput {
@@ -970,7 +990,110 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
       y_texture.sample(texture_sampler, input.texture_position).r,
       cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
 
-  return ycbcrToRGBTransform * ycbcr;
+  return sdr_output(ycbcrToRGBTransform * ycbcr);
+}
+
+template <typename T>
+vec<T, 3> video_yuv(float2 uv, texture2d<T> y_texture,
+                    texture2d<T> chroma_texture, constant float4 *color) {
+  constexpr sampler bilinear(filter::linear, address::clamp_to_edge);
+  vec<T, 4> sample = vec<T, 4>(
+      y_texture.sample(bilinear, uv).r,
+      chroma_texture.sample(bilinear, uv + color[3].xy).rg, T(1.0));
+  return vec<T, 3>(dot(vec<T, 4>(color[0]), sample),
+                   dot(vec<T, 4>(color[1]), sample),
+                   dot(vec<T, 4>(color[2]), sample));
+}
+
+half4 expand_sdr(float3 p3, float headroom) {
+  float luminance = dot(p3, float3(0.228975f, 0.691739f, 0.079286f));
+  float highlight = saturate(2.0f * luminance - 1.0f);
+  float gain = 1.0f + (headroom - 1.0f) * highlight * highlight;
+  return half4(half3(p3 * gain), 1.0h);
+}
+
+fragment half4 video_yuv_fragment(
+    SurfaceFragmentInput input [[stage_in]],
+    texture2d<half> y_texture [[texture(SurfaceInputIndex_YTexture)]],
+    texture2d<half> cb_cr_texture [[texture(SurfaceInputIndex_CbCrTexture)]],
+    constant float4 *color [[buffer(SurfaceInputIndex_Color)]]) {
+  half3 rgb = video_yuv(input.texture_position, y_texture, cb_cr_texture, color);
+  if (output_space == 0u || color[3].w == 0.0f) {
+    return half4(sdr_output(float4(float3(rgb), 1.0f)));
+  }
+  float3 encoded = saturate(float3(rgb));
+  float gamma = color[3].z;
+  float3 linear = gamma == 0.0f ? decode_srgb(encoded) : pow(encoded, float3(gamma));
+  float3 p3 = color[4].x == 0.0f
+      ? srgb_to_p3(linear)
+      : float3x3(color[4].xyz, color[5].xyz, color[6].xyz) * linear;
+  return expand_sdr(p3, color[3].w);
+}
+
+float3 map_pq(float3 pq, float peak, float headroom) {
+  float3 p = pow(pq, float3(32.0f / 2523.0f));
+  float3 linear = pow(max(p - 3424.0f / 4096.0f, 0.0f) /
+                      (2413.0f / 128.0f - 2392.0f / 128.0f * p),
+                      float3(16384.0f / 2610.0f)) * (10000.0f / 203.0f);
+  float3 rgb = float3x3(float3(1.343578f, -0.065297f, 0.002822f),
+                        float3(-0.282180f, 1.075788f, -0.019599f),
+                        float3(-0.061398f, -0.010491f, 1.016777f)) * linear;
+  float minimum = min3(rgb.r, rgb.g, rgb.b);
+  if (minimum < 0.0f) {
+    float luma = dot(linear, float3(0.2627f, 0.6780f, 0.0593f));
+    rgb = mix(rgb, float3(luma), -minimum / (luma - minimum));
+  }
+  float maximum = max3(rgb.r, rgb.g, rgb.b);
+  float knee = min(1.0f, headroom * 0.75f);
+  if (maximum > knee && peak > headroom) {
+    float x = min(maximum, peak) - knee;
+    float slope = 1.0f / (headroom - knee) - 1.0f / (peak - knee);
+    rgb *= (knee + x / (1.0f + slope * x)) / maximum;
+  } else if (maximum > headroom) {
+    rgb *= headroom / maximum;
+  }
+  return rgb;
+}
+
+fragment half4 video_edr_fragment(
+    SurfaceFragmentInput input [[stage_in]],
+    texture2d<float> y_texture [[texture(SurfaceInputIndex_YTexture)]],
+    texture2d<float> cb_cr_texture [[texture(SurfaceInputIndex_CbCrTexture)]],
+    constant float4 *color [[buffer(SurfaceInputIndex_Color)]]) {
+  float3 pq = saturate(video_yuv(input.texture_position, y_texture, cb_cr_texture, color));
+  return half4(half3(map_pq(pq, color[3].z, color[3].w)), 1.0h);
+}
+
+fragment half4 video_pq_fragment(
+    SurfaceFragmentInput input [[stage_in]],
+    texture2d<float> y_texture [[texture(SurfaceInputIndex_YTexture)]],
+    texture2d<float> cb_cr_texture [[texture(SurfaceInputIndex_CbCrTexture)]],
+    texture3d<half> tone_map [[texture(SurfaceInputIndex_ToneMap)]],
+    constant float4 *color [[buffer(SurfaceInputIndex_Color)]]) {
+  constexpr sampler trilinear(filter::linear, address::clamp_to_edge);
+  float3 rgb = video_yuv(input.texture_position, y_texture, cb_cr_texture, color);
+  float3 coordinate = (saturate(rgb) * color[3].z + 0.5f) / color[3].w;
+  return half4(tone_map.sample(trilinear, coordinate).rgb, 1.0h);
+}
+
+fragment float4 bgra_surface_fragment(
+    SurfaceFragmentInput input [[stage_in]],
+    texture2d<float> video_texture [[texture(SurfaceInputIndex_YTexture)]],
+    constant float2 &params [[buffer(SurfaceInputIndex_Color)]]) {
+  constexpr sampler bilinear(filter::linear, address::clamp_to_edge);
+  float3 rgb = video_texture.sample(bilinear, input.texture_position).rgb;
+  if (params.x > 0.0f) {
+    float3 p3 = map_pq(rgb, 1000.0f / 203.0f, max(params.y, 1.0f));
+    if (output_space != 0u) return float4(p3, 1.0f);
+    float3 srgb = float3x3(float3(1.224745f, -0.042058f, -0.019642f),
+                           float3(-0.224904f, 1.042081f, -0.078655f),
+                           float3(0.0f, 0.0f, 1.098537f)) * p3;
+    return float4(linear_to_srgb(saturate(srgb)), 1.0f);
+  }
+  if (output_space != 0u && params.y > 1.0f) {
+    return float4(expand_sdr(srgb_to_p3(decode_srgb(rgb)), min(params.y, 2.0f)));
+  }
+  return sdr_output(float4(rgb, 1.0f));
 }
 
 struct NativeViewVertexOutput {
@@ -1066,10 +1189,10 @@ float4 srgb_to_oklab(float4 color) {
   float s_ = pow(s, 1.0/3.0);
 
   return float4(
-   	0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
-   	1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
-   	0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
-   	color.a
+    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    color.a
   );
 }
 
@@ -1084,9 +1207,9 @@ float4 oklab_to_srgb(float4 color) {
   float s = s_ * s_ * s_;
 
   float3 linear_rgb = float3(
-   	4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-   	-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-   	-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
   );
 
   // Convert linear sRGB to non-linear sRGB

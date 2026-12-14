@@ -41,8 +41,8 @@ use objc2::{
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
-    NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
+    NSButton, NSColor, NSCursor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
+    NSDraggingImageComponentIconKey, NSDraggingItem, NSEvent, NSEventModifierFlags, NSEventType,
     NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
@@ -401,15 +401,9 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
             return;
         };
 
-        let window_state = get_window_state(&*active_window);
-        let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
-            window_state.cursor_style = style;
-            let _: () = msg_send![
-                window_state.native_window,
-                invalidateCursorRectsForView: window_state.native_view.as_ptr()
-            ];
-        }
+        get_window_state(&*active_window)
+            .lock()
+            .update_cursor_style(style);
     }
 }
 
@@ -439,6 +433,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
         decl.add_method(
             sel!(windowWillEnterFullScreen:),
             window_will_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
+            sel!(windowDidEnterFullScreen:),
+            window_did_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
             sel!(windowDidFailToEnterFullScreen:),
@@ -662,6 +660,11 @@ enum FrameSource {
     DisplayLink(Option<WindowFrameSource>),
 }
 
+enum FullscreenTransition {
+    Entering,
+    Exiting,
+}
+
 struct MacWindowState {
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
@@ -674,6 +677,8 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
+    hdr_video: bool,
+    edr_headroom: Option<f32>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -708,7 +713,8 @@ struct MacWindowState {
     // windows draw their own titlebar and move the window via `start_window_move`.
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
-    is_exiting_fullscreen: bool,
+    fullscreen_transition: Option<FullscreenTransition>,
+    fullscreen_transition_completed_callback: Option<Rc<dyn Fn()>>,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -730,7 +736,12 @@ impl MacWindowState {
         }
 
         if let Some(traffic_light_position) = self.traffic_light_position {
-            if self.is_fullscreen() && !self.is_exiting_fullscreen {
+            if self.is_fullscreen()
+                && !matches!(
+                    self.fullscreen_transition,
+                    Some(FullscreenTransition::Exiting)
+                )
+            {
                 self.restore_traffic_light();
                 return;
             }
@@ -840,10 +851,27 @@ impl MacWindowState {
         })
     }
 
+    fn video_headroom(&self) -> Option<f32> {
+        if !self.hdr_video {
+            return None;
+        }
+        let screen = self.native_window().screen()?;
+        (screen.maximumPotentialExtendedDynamicRangeColorComponentValue() > 1.)
+            .then(|| screen.maximumExtendedDynamicRangeColorComponentValue() as f32)
+    }
+
     fn native_window(&self) -> &NSWindow {
         // SAFETY: `MacWindow::open` initializes this pointer with an `NSWindow` or `NSPanel` instance.
         // Both types can be borrowed as `NSWindow`.
         unsafe { &*self.native_window.cast::<NSWindow>() }
+    }
+
+    fn update_cursor_style(&mut self, style: CursorStyle) {
+        if self.cursor_style != style {
+            self.cursor_style = style;
+            let view = unsafe { self.native_view.cast::<NSView>().as_ref() };
+            self.native_window().invalidateCursorRectsForView(view);
+        }
     }
 
     fn traffic_light_buttons(&self) -> Option<TrafficLightButtons> {
@@ -942,6 +970,16 @@ impl MacWindowState {
             .contains(NSWindowStyleMask::FullScreen)
     }
 
+    fn complete_fullscreen_transition(&mut self) {
+        if self.fullscreen_transition.take().is_some()
+            && let Some(callback) = self.fullscreen_transition_completed_callback.clone()
+        {
+            self.foreground_executor
+                .spawn(async move { callback() })
+                .detach();
+        }
+    }
+
     fn toggle_simple_fullscreen(&mut self) -> Option<SimpleFullscreenPlan> {
         // If the window is in native fullscreen, simple fullscreen would conflict
         // with AppKit's own fullscreen handling, so ignore the request.
@@ -1021,6 +1059,19 @@ pub(crate) struct MacWindow(
 );
 
 impl MacWindow {
+    fn draw_scene(&self, scene: &gpui::Scene) {
+        let mut this = self.0.lock();
+        let native_view_layout = native_views::plan_layout(&this, scene);
+        native_views::update_background(&mut this, scene);
+        native_views::scene_drawn(&mut this, scene);
+        this.hdr_video = renderer::has_hdr_video(scene);
+        let headroom = this.video_headroom();
+        this.edr_headroom = headroom;
+        this.renderer.draw_with_edr(scene, headroom);
+        drop(this);
+        native_views::apply_layout(&self.0, native_view_layout);
+    }
+
     pub fn open(
         handle: AnyWindowHandle,
         WindowParams {
@@ -1036,18 +1087,16 @@ impl MacWindow {
             display_id,
             window_min_size,
             tabbing_identifier,
-            use_display_p3,
             ..
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
         foreground_executor: ForegroundExecutor,
         background_executor: BackgroundExecutor,
-        renderer_context: renderer::Context,
+        renderer: renderer::Renderer,
         marker: MainThreadMarker,
     ) -> Result<Self> {
         let bounds = window_bounds.get_bounds();
         autoreleasepool(|_| unsafe {
-            let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
@@ -1197,6 +1246,8 @@ impl MacWindow {
                     cursor_visible,
                     frame_source,
                     renderer,
+                    hdr_video: false,
+                    edr_headroom: None,
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -1228,7 +1279,8 @@ impl MacWindow {
                     first_mouse: false,
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
-                    is_exiting_fullscreen: false,
+                    fullscreen_transition: None,
+                    fullscreen_transition_completed_callback: None,
                     simple_fullscreen_state: None,
                     move_tab_to_new_window_callback: None,
                     merge_all_windows_callback: None,
@@ -1435,6 +1487,23 @@ impl MacWindow {
                 Some(handle)
             } else {
                 None
+            }
+        }
+    }
+
+    pub(crate) fn refresh_hdr_windows(mtm: MainThreadMarker) {
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        for window in app.windows().iter() {
+            // SAFETY: AppKit retains these windows on the main thread. Check the
+            // GPUI class and initialized state before accessing its ivar.
+            let state = unsafe {
+                if !is_gpui_window(Retained::as_ptr(&window).cast_mut().cast()) {
+                    continue;
+                }
+                window_state_if_set(&window)
+            };
+            if let Some(state) = state {
+                refresh_hdr_video(&state);
             }
         }
     }
@@ -1949,6 +2018,27 @@ impl PlatformWindow for MacWindow {
         false
     }
 
+    fn set_cursor_style(&self, style: CursorStyle) -> bool {
+        let mut state = self.0.lock();
+        let native = state.native_window();
+        let point = NSEvent::mouseLocation();
+        let frame = native.frame();
+        if native.isVisible()
+            && (frame.min().x..frame.max().x).contains(&point.x)
+            && (frame.min().y..frame.max().y).contains(&point.y)
+            && NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, self.1)
+                == native.windowNumber()
+        {
+            let inactive = !native.isKeyWindow();
+            state.update_cursor_style(style);
+            if inactive && !native_views::native_view_sets_cursor(&state) {
+                let cursor = unsafe { &*native_cursor(style).cast::<NSCursor>() };
+                cursor.set();
+            }
+        }
+        true
+    }
+
     fn set_title(&mut self, title: &str) {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
@@ -2167,6 +2257,14 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn is_fullscreen_transitioning(&self) -> bool {
+        self.0.lock().fullscreen_transition.is_some()
+    }
+
+    fn on_fullscreen_transition_completed(&self, callback: Rc<dyn Fn()>) {
+        self.0.lock().fullscreen_transition_completed_callback = Some(callback);
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.as_ref().lock().request_frame_callback = Some(callback);
     }
@@ -2274,13 +2372,14 @@ impl PlatformWindow for MacWindow {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
         }
-        let mut this = self.0.lock();
-        let native_view_layout = native_views::plan_layout(&this, scene);
-        native_views::update_background(&mut this, scene);
-        native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
-        drop(this);
-        native_views::apply_layout(&self.0, native_view_layout);
+        self.draw_scene(scene);
+    }
+
+    fn draw_video_frame(&self, scene: &gpui::Scene) {
+        if let Some(view_link) = &self.2 {
+            view_link.did_present_video_frame();
+        }
+        self.draw_scene(scene);
     }
 
     unsafe fn attach_native_view(
@@ -2846,6 +2945,23 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
             CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
             CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
+            CursorStyle::ZoomIn => {
+                let image: *mut AnyObject = msg_send![
+                    class!(NSImage),
+                    imageWithSystemSymbolName: ns_string("plus.magnifyingglass"),
+                    accessibilityDescription: ptr::null_mut::<AnyObject>()
+                ];
+                if image.is_null() {
+                    msg_send![class!(NSCursor), crosshairCursor]
+                } else {
+                    let size: NSSize = msg_send![image, size];
+                    let cursor: *mut AnyObject = msg_send![class!(NSCursor), alloc];
+                    let cursor: *mut AnyObject = msg_send![
+                        cursor, initWithImage: image, hotSpot: NSPoint::new(size.width / 2., size.height / 2.)
+                    ];
+                    msg_send![cursor, autorelease]
+                }
+            }
             CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
             CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],
             CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
@@ -3353,6 +3469,7 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
         .spawn({
             let window_state = window_state.clone();
             async move {
+                refresh_hdr_video(&window_state);
                 let mut state = window_state.lock();
                 let visibility = visibility(&state);
                 if state.last_visibility == Some(visibility) {
@@ -3426,15 +3543,21 @@ extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut Any
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.fullscreen_restore_bounds = lock.bounds();
-    lock.is_exiting_fullscreen = false;
+    lock.fullscreen_transition = Some(FullscreenTransition::Entering);
     lock.pre_fullscreen_traffic_light_frames = lock.traffic_light_frames;
     lock.restore_traffic_light();
     lock.apply_fullscreen_titlebar_opacity();
 }
 
+extern "C" fn window_did_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    window_state.lock().complete_fullscreen_transition();
+}
+
 extern "C" fn window_did_fail_to_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
+    lock.complete_fullscreen_transition();
     lock.restore_windowed_titlebar_transparency();
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
     lock.move_traffic_light();
@@ -3443,7 +3566,7 @@ extern "C" fn window_did_fail_to_enter_fullscreen(this: &AnyObject, _: Sel, _: *
 extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.is_exiting_fullscreen = true;
+    lock.fullscreen_transition = Some(FullscreenTransition::Exiting);
     lock.restore_windowed_titlebar_transparency();
     lock.move_traffic_light();
 }
@@ -3451,7 +3574,7 @@ extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyO
 extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.is_exiting_fullscreen = false;
+    lock.complete_fullscreen_transition();
     if lock.is_fullscreen() {
         lock.apply_fullscreen_titlebar_opacity();
     }
@@ -3463,7 +3586,7 @@ extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyOb
     // WINDOW_STATE_IVAR with an Rc<Mutex<MacWindowState>> during window creation.
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.is_exiting_fullscreen = false;
+    lock.complete_fullscreen_transition();
     // Moving the buttons during the transition captures their fullscreen frames.
     // Keep using the native windowed frames when restoring them on the next entry.
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
@@ -3532,6 +3655,25 @@ extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObje
     report_display_change(&window_state);
 }
 
+fn refresh_hdr_video(window_state: &Rc<Mutex<MacWindowState>>) {
+    let mut state = window_state.lock();
+    if !state.hdr_video
+        || visibility(&state) != WindowVisibility::Visible
+        || state.video_headroom() == state.edr_headroom
+    {
+        return;
+    }
+    let Some(mut callback) = state.request_frame_callback.take() else {
+        return;
+    };
+    drop(state);
+    callback(RequestFrameOptions {
+        require_presentation: true,
+        ..Default::default()
+    });
+    window_state.lock().request_frame_callback = Some(callback);
+}
+
 fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
     let executor = window_state.lock().foreground_executor.clone();
     // AppKit can post screen changes while GPUI is updating a window, e.g.
@@ -3540,6 +3682,7 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
         .spawn({
             let window_state = window_state.clone();
             async move {
+                refresh_hdr_video(&window_state);
                 let callback = window_state.lock().display_changed_callback.take();
                 if let Some(mut callback) = callback {
                     callback();

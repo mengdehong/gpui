@@ -15,24 +15,32 @@ use objc2_core_video::{
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
+#[cfg(target_os = "macos")]
+use objc2_core_video::{
+    CVPixelBuffer, kCVPixelFormatType_32BGRA, kCVPixelFormatType_ARGB2101010LEPacked,
+};
 use objc2_foundation::{NSRange, NSString};
+#[cfg(any(test, feature = "headless-renderer"))]
+use objc2_metal::MTLBlitCommandEncoder;
 #[cfg(any(test, feature = "bench-support"))]
 use objc2_metal::MTLCommandBufferStatus;
-#[cfg(target_os = "macos")]
-use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLDataType, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable,
+    MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
-#[cfg(any(test, feature = "headless-renderer"))]
-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+#[cfg(target_os = "macos")]
+use objc2_metal::{MTLCopyAllDevices, MTLTextureType};
+#[cfg(any(target_os = "macos", test, feature = "headless-renderer"))]
+use objc2_metal::{MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
+#[cfg(target_os = "macos")]
+use video_frame::macos::{HDR_LUT_EDGE, HdrToSdr, Planes, Primaries, Transfer, Yuv};
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
@@ -117,6 +125,19 @@ impl InstanceBufferPool {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn has_hdr_video(scene: &Scene) -> bool {
+    scene.surfaces.iter().any(|surface| {
+        surface.video_frame.as_ref().is_some_and(|frame| {
+            frame.sdr_to_hdr()
+                || frame.packed_pq()
+                || frame
+                    .yuv()
+                    .is_some_and(|yuv| yuv.color.transfer == Transfer::Pq)
+        })
+    })
+}
+
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
@@ -128,21 +149,18 @@ pub struct MetalRenderer {
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
-    depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    pipelines: MetalPipelines,
+    #[cfg(target_os = "macos")]
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    #[cfg(target_os = "macos")]
+    edr: std::cell::OnceCell<Option<EdrOutput>>,
+    #[cfg(target_os = "macos")]
+    hdr_lut: Option<(HdrToSdr, Retained<ProtocolObject<dyn MTLTexture>>)>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
-    core_video_texture_cache: CFRetained<CVMetalTextureCache>,
+    core_video_texture_cache: Option<CFRetained<CVMetalTextureCache>>,
+    surface_sizes: Vec<[usize; 2]>,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
@@ -156,10 +174,11 @@ impl MetalRenderer {
         transparent: bool,
         use_display_p3: bool,
     ) -> Result<Self> {
-        let device = Self::create_device()?;
-        let layer = CAMetalLayer::new();
-        Self::configure_layer(&layer, &device, transparent, use_display_p3);
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+        Ok(PreparedRenderer::new()?.create_renderer(
+            instance_buffer_pool,
+            transparent,
+            use_display_p3,
+        ))
     }
 
     /// Creates a renderer for a CAMetalLayer owned by a platform view, such as
@@ -170,10 +189,10 @@ impl MetalRenderer {
         layer: &CAMetalLayer,
         transparent: bool,
     ) -> Result<Self> {
-        let device = Self::create_device()?;
+        let prepared = PreparedRenderer::new()?;
         let layer = layer.retain();
-        Self::configure_layer(&layer, &device, transparent, false);
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+        Self::configure_layer(&layer, &prepared.device, transparent, false);
+        Ok(prepared.finish(Some(layer), !transparent, instance_buffer_pool))
     }
 
     fn configure_layer(
@@ -213,8 +232,7 @@ impl MetalRenderer {
     /// window, or AppKit. Use `render_scene_to_image()` to render scenes.
     #[cfg(any(test, feature = "headless-renderer"))]
     pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Result<Self> {
-        let device = Self::create_device()?;
-        Self::new_internal(device, None, true, instance_buffer_pool)
+        Ok(PreparedRenderer::new()?.finish(None, true, instance_buffer_pool))
     }
 
     #[cfg(target_os = "macos")]
@@ -245,13 +263,202 @@ impl MetalRenderer {
     fn system_default_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>> {
         MTLCreateSystemDefaultDevice().context("accessing a compatible Metal device")
     }
+}
 
-    fn new_internal(
-        device: Retained<ProtocolObject<dyn MTLDevice>>,
-        layer: Option<Retained<CAMetalLayer>>,
-        opaque: bool,
-        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+struct MetalPipelines {
+    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    #[cfg(target_os = "macos")]
+    bgra_surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    #[cfg(target_os = "macos")]
+    yuv_pipeline_states: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
+    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum OutputSpace {
+    Sdr = 0,
+    #[cfg(target_os = "macos")]
+    LinearP3FromSrgb = 1,
+    #[cfg(target_os = "macos")]
+    LinearP3 = 2,
+}
+
+impl MetalPipelines {
+    fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        library: &ProtocolObject<dyn MTLLibrary>,
+        output: OutputSpace,
     ) -> Result<Self> {
+        let constants = MTLFunctionConstantValues::new();
+        // SAFETY: Metal copies the repr(u32) value into the uint constant at index zero.
+        unsafe {
+            constants.setConstantValue_type_atIndex(
+                ptr::NonNull::from_ref(&output).cast(),
+                MTLDataType::UInt,
+                0,
+            );
+        }
+        let pixel_format = if output == OutputSpace::Sdr {
+            MTLPixelFormat::BGRA8Unorm
+        } else {
+            MTLPixelFormat::RGBA16Float
+        };
+        let pipeline = |label, vertex, fragment, blending| {
+            build_pipeline_state(
+                device,
+                library,
+                label,
+                vertex,
+                fragment,
+                (pixel_format, &constants),
+                blending,
+            )
+        };
+        let path_tiles_pipeline_state =
+            pipeline("path_tiles", "path_tile_vertex", "path_tile_fragment", true)?;
+        let shadows_pipeline_state = pipeline("shadows", "shadow_vertex", "shadow_fragment", true)?;
+        let quads_pipeline_state = pipeline("quads", "quad_vertex", "quad_fragment", true)?;
+        let opaque_quads_pipeline_state = pipeline(
+            "opaque_quads",
+            "opaque_quad_vertex",
+            "opaque_quad_fragment",
+            false,
+        )?;
+        let underlines_pipeline_state =
+            pipeline("underlines", "underline_vertex", "underline_fragment", true)?;
+        let monochrome_sprites_pipeline_state = pipeline(
+            "monochrome_sprites",
+            "monochrome_sprite_vertex",
+            "monochrome_sprite_fragment",
+            true,
+        )?;
+        let polychrome_sprites_pipeline_state = pipeline(
+            "polychrome_sprites",
+            "polychrome_sprite_vertex",
+            "polychrome_sprite_fragment",
+            true,
+        )?;
+        let surfaces_pipeline_state =
+            pipeline("surfaces", "surface_vertex", "surface_fragment", true)?;
+        #[cfg(target_os = "macos")]
+        let bgra_surfaces_pipeline_state = pipeline(
+            "bgra_surfaces",
+            "surface_vertex",
+            "bgra_surface_fragment",
+            true,
+        )?;
+        #[cfg(target_os = "macos")]
+        let yuv_pipeline_states = [
+            pipeline("YUV SDR", "surface_vertex", "video_yuv_fragment", false)?,
+            pipeline(
+                "YUV HDR",
+                "surface_vertex",
+                if output == OutputSpace::Sdr {
+                    "video_pq_fragment"
+                } else {
+                    "video_edr_fragment"
+                },
+                false,
+            )?,
+        ];
+        // Blending is off so that the transparent output replaces what was drawn beneath it.
+        let native_views_pipeline_state = pipeline(
+            "native_views",
+            "native_view_vertex",
+            "native_view_fragment",
+            false,
+        )?;
+
+        let depth_write_state = build_depth_stencil_state(device, true)?;
+        let depth_test_state = build_depth_stencil_state(device, false)?;
+
+        Ok(Self {
+            path_tiles_pipeline_state,
+            shadows_pipeline_state,
+            quads_pipeline_state,
+            opaque_quads_pipeline_state,
+            underlines_pipeline_state,
+            monochrome_sprites_pipeline_state,
+            polychrome_sprites_pipeline_state,
+            surfaces_pipeline_state,
+            #[cfg(target_os = "macos")]
+            bgra_surfaces_pipeline_state,
+            #[cfg(target_os = "macos")]
+            yuv_pipeline_states,
+            native_views_pipeline_state,
+            depth_write_state,
+            depth_test_state,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct EdrOutput {
+    pipelines: MetalPipelines,
+    color_space: CFRetained<CGColorSpace>,
+    original_space: Option<Retained<CGColorSpace>>,
+    headroom: f32,
+    rendering: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl EdrOutput {
+    fn new(
+        layer: &CAMetalLayer,
+        device: &ProtocolObject<dyn MTLDevice>,
+        library: &ProtocolObject<dyn MTLLibrary>,
+    ) -> Result<Self> {
+        // SAFETY: Core Graphics owns both static color space names.
+        let (linear_p3, p3) = unsafe {
+            (
+                objc2_core_graphics::kCGColorSpaceExtendedLinearDisplayP3,
+                kCGColorSpaceDisplayP3,
+            )
+        };
+        let color_space = CGColorSpace::with_name(Some(linear_p3))
+            .context("creating extended linear Display P3 color space")?;
+        let original_space = layer.colorspace();
+        let original_name = original_space
+            .as_deref()
+            .and_then(|space| CGColorSpace::name(Some(space)));
+        let output = if original_name.as_deref() == Some(p3) {
+            OutputSpace::LinearP3
+        } else {
+            OutputSpace::LinearP3FromSrgb
+        };
+        Ok(Self {
+            pipelines: MetalPipelines::new(device, library, output)?,
+            color_space,
+            original_space,
+            headroom: 1.,
+            rendering: false,
+        })
+    }
+}
+
+pub struct PreparedRenderer {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    is_apple_gpu: bool,
+    is_unified_memory: bool,
+    pipelines: MetalPipelines,
+    #[cfg(target_os = "macos")]
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+}
+
+impl PreparedRenderer {
+    pub fn new() -> Result<Self> {
+        let device = MetalRenderer::create_device()?;
         #[cfg(feature = "runtime_shaders")]
         let library = device
             .newLibraryWithSource_options_error(
@@ -275,141 +482,73 @@ impl MetalRenderer {
         // https://developer.apple.com/documentation/metal/mtlgpufamily
         let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
 
-        let path_tiles_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "path_tiles",
-            "path_tile_vertex",
-            "path_tile_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let shadows_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "shadows",
-            "shadow_vertex",
-            "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let quads_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "quads",
-            "quad_vertex",
-            "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let opaque_quads_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "opaque_quads",
-            "opaque_quad_vertex",
-            "opaque_quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            false,
-        )?;
-        let underlines_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "underlines",
-            "underline_vertex",
-            "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let monochrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "monochrome_sprites",
-            "monochrome_sprite_vertex",
-            "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let polychrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "polychrome_sprites",
-            "polychrome_sprite_vertex",
-            "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let surfaces_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "surfaces",
-            "surface_vertex",
-            "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        // Blending is off so that the transparent output replaces what was drawn beneath it.
-        let native_views_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "native_views",
-            "native_view_vertex",
-            "native_view_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            false,
-        )?;
-
-        let depth_write_state = build_depth_stencil_state(&device, true)?;
-        let depth_test_state = build_depth_stencil_state(&device, false)?;
-
+        let pipelines = MetalPipelines::new(&device, &library, OutputSpace::Sdr)?;
         let command_queue = device.newCommandQueue().context("creating command queue")?;
-        let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
+        Ok(Self {
+            device,
+            command_queue,
+            is_apple_gpu,
+            is_unified_memory,
+            #[cfg(target_os = "macos")]
+            library,
+            pipelines,
+        })
+    }
+
+    pub fn create_renderer(
+        self,
+        context: Context,
+        transparent: bool,
+        use_display_p3: bool,
+    ) -> MetalRenderer {
+        let layer = CAMetalLayer::new();
+        MetalRenderer::configure_layer(&layer, &self.device, transparent, use_display_p3);
+        self.finish(Some(layer), !transparent, context)
+    }
+
+    fn finish(
+        self,
+        layer: Option<Retained<CAMetalLayer>>,
+        opaque: bool,
+        instance_buffer_pool: Context,
+    ) -> MetalRenderer {
+        let supports_shared_storage = cfg!(target_os = "ios") || self.is_apple_gpu;
         #[expect(
             clippy::arc_with_non_send_sync,
             reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
         )]
-        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
-        let mut cache = ptr::null_mut();
-        // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
-        let status = unsafe {
-            CVMetalTextureCache::create(None, None, &device, None, ptr::NonNull::from(&mut cache))
-        };
-        anyhow::ensure!(
-            status == kCVReturnSuccess,
-            "creating CoreVideo Metal texture cache: status {status}"
-        );
-        let cache = ptr::NonNull::new(cache).context("retrieving CoreVideo Metal texture cache")?;
-        // SAFETY: The successful create call transfers ownership of this non-null cache.
-        let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
-
-        Ok(Self {
-            device,
+        let sprite_atlas = Arc::new(MetalAtlas::new(
+            self.device.clone(),
+            supports_shared_storage,
+        ));
+        MetalRenderer {
+            device: self.device,
             layer,
             presents_with_transaction: false,
-            is_apple_gpu,
-            is_unified_memory,
+            is_apple_gpu: self.is_apple_gpu,
+            is_unified_memory: self.is_unified_memory,
             opaque,
             shows_native_views: false,
-            command_queue,
-            path_tiles_pipeline_state,
-            shadows_pipeline_state,
-            quads_pipeline_state,
-            opaque_quads_pipeline_state,
-            underlines_pipeline_state,
-            monochrome_sprites_pipeline_state,
-            polychrome_sprites_pipeline_state,
-            surfaces_pipeline_state,
-            native_views_pipeline_state,
-            depth_write_state,
-            depth_test_state,
+            command_queue: self.command_queue,
+            pipelines: self.pipelines,
+            #[cfg(target_os = "macos")]
+            library: self.library,
+            #[cfg(target_os = "macos")]
+            edr: Default::default(),
+            #[cfg(target_os = "macos")]
+            hdr_lut: None,
             depth_texture: None,
             instance_buffer_pool,
             sprite_atlas,
-            core_video_texture_cache,
+            core_video_texture_cache: None,
+            surface_sizes: Vec::new(),
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
-        })
+        }
     }
+}
 
+impl MetalRenderer {
     pub fn layer(&self) -> Option<&CAMetalLayer> {
         self.layer.as_deref()
     }
@@ -453,7 +592,65 @@ impl MetalRenderer {
         // nothing to do
     }
 
+    #[cfg(target_os = "macos")]
+    fn edr_target(&self) -> Option<&EdrOutput> {
+        self.edr
+            .get()
+            .and_then(Option::as_ref)
+            .filter(|edr| edr.rendering)
+    }
+
+    fn pipelines(&self) -> &MetalPipelines {
+        #[cfg(target_os = "macos")]
+        if let Some(edr) = self.edr_target() {
+            return &edr.pipelines;
+        }
+        &self.pipelines
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_output(&mut self, layer: &CAMetalLayer, headroom: Option<f32>) {
+        let wants_edr = headroom.is_some();
+        if wants_edr {
+            self.edr.get_or_init(|| {
+                EdrOutput::new(layer, &self.device, &self.library)
+                    .inspect_err(|error| log::warn!("EDR unavailable, using SDR: {error:#}"))
+                    .ok()
+            });
+        }
+        let Some(edr) = self.edr.get_mut().and_then(Option::as_mut) else {
+            return;
+        };
+        edr.headroom = headroom
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.)
+            .clamp(1., 10_000. / 203.);
+        if wants_edr == layer.wantsExtendedDynamicRangeContent() {
+            return;
+        }
+        if wants_edr {
+            layer.setPixelFormat(MTLPixelFormat::RGBA16Float);
+            layer.setColorspace(Some(&edr.color_space));
+            layer.setWantsExtendedDynamicRangeContent(true);
+        } else {
+            layer.setWantsExtendedDynamicRangeContent(false);
+            layer.setColorspace(edr.original_space.as_deref());
+            layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        }
+    }
+
     pub fn draw(&mut self, scene: &Scene) {
+        self.draw_layer(scene, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    /// Draws EDR video using the current display headroom. Pass None for an SDR
+    /// display, and Some(1.0) while an EDR display is still gaining headroom.
+    pub fn draw_with_edr(&mut self, scene: &Scene, headroom: Option<f32>) {
+        self.draw_layer(scene, headroom.filter(|_| has_hdr_video(scene)));
+    }
+
+    fn draw_layer(&mut self, scene: &Scene, _headroom: Option<f32>) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -470,6 +667,8 @@ impl MetalRenderer {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
         }
+        #[cfg(target_os = "macos")]
+        self.prepare_output(&layer, _headroom);
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
@@ -485,7 +684,7 @@ impl MetalRenderer {
             (texture.height() as i32).into(),
         );
 
-        let command_buffer = match self.render_frame(scene, &drawable.texture(), viewport_size) {
+        let command_buffer = match self.render_frame(scene, &texture, viewport_size) {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
@@ -509,6 +708,47 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        #[cfg(target_os = "macos")]
+        if let Some(edr) = self.edr.get_mut().and_then(Option::as_mut) {
+            edr.rendering = texture.pixelFormat() == MTLPixelFormat::RGBA16Float;
+        }
+        if scene.surfaces.is_empty() {
+            self.core_video_texture_cache = None;
+            self.surface_sizes.clear();
+        } else if self.core_video_texture_cache.is_none() {
+            let mut cache = ptr::null_mut();
+            let status = unsafe {
+                CVMetalTextureCache::create(
+                    None,
+                    None,
+                    &self.device,
+                    None,
+                    ptr::NonNull::from(&mut cache),
+                )
+            };
+            anyhow::ensure!(
+                status == kCVReturnSuccess,
+                "creating CoreVideo Metal texture cache: status {status}"
+            );
+            let cache =
+                ptr::NonNull::new(cache).context("retrieving CoreVideo Metal texture cache")?;
+            self.core_video_texture_cache = Some(unsafe { CFRetained::from_raw(cache) });
+        }
+        if let Some(cache) = &self.core_video_texture_cache {
+            let sizes = scene.surfaces.iter().map(|surface| {
+                [
+                    CVPixelBufferGetWidth(&surface.image_buffer),
+                    CVPixelBufferGetHeight(&surface.image_buffer),
+                ]
+            });
+            if !self.surface_sizes.iter().copied().eq(sizes.clone()) {
+                if !self.surface_sizes.is_empty() {
+                    cache.flush(0);
+                }
+                self.surface_sizes.clear();
+                self.surface_sizes.extend(sizes);
+            }
+        }
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -536,10 +776,20 @@ impl MetalRenderer {
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
+        #[cfg(target_os = "macos")]
+        let surface_frames = Cell::new(
+            scene
+                .surfaces
+                .iter()
+                .filter_map(|surface| surface.video_frame.clone())
+                .collect::<Vec<_>>(),
+        );
         let atlas_frame = self.sprite_atlas.begin_frame();
         let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                #[cfg(target_os = "macos")]
+                drop(surface_frames.take());
                 if let Some((instance_buffer, _surface_textures, atlas_frame)) =
                     frame_resources.take()
                 {
@@ -742,7 +992,7 @@ impl MetalRenderer {
         }
 
         self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        command_encoder.setDepthStencilState(Some(&self.pipelines().depth_test_state));
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -869,8 +1119,8 @@ impl MetalRenderer {
         }
         let quad_count_value = quad_count as u32;
 
-        command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
-        command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+        command_encoder.setRenderPipelineState(&self.pipelines().opaque_quads_pipeline_state);
+        command_encoder.setDepthStencilState(Some(&self.pipelines().depth_write_state));
         // SAFETY: The scene's quads and the copied count match the shader layouts and slots.
         // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
@@ -904,7 +1154,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.native_views_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines().native_views_pipeline_state);
         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
         // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
@@ -933,7 +1183,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines().path_tiles_pipeline_state);
         // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -982,7 +1232,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.shadows_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines().shadows_pipeline_state);
         // SAFETY: The scene's shadow range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1016,7 +1266,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.quads_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines().quads_pipeline_state);
         // SAFETY: The scene's quad range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1050,7 +1300,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.underlines_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines().underlines_pipeline_state);
         // SAFETY: The scene's underline range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1092,7 +1342,7 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.monochrome_sprites_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines().monochrome_sprites_pipeline_state);
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1143,7 +1393,7 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.polychrome_sprites_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines().polychrome_sprites_pipeline_state);
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1184,11 +1434,11 @@ impl MetalRenderer {
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
-        }
+        let cache = self
+            .core_video_texture_cache
+            .clone()
+            .context("retrieving CoreVideo Metal texture cache")?;
 
-        command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
         // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
         unsafe {
@@ -1207,6 +1457,81 @@ impl MetalRenderer {
             );
 
             let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
+            #[cfg(target_os = "macos")]
+            if pixel_format == kCVPixelFormatType_32BGRA
+                || pixel_format == kCVPixelFormatType_ARGB2101010LEPacked
+            {
+                let (texture, metal) = match Self::import_bgra_surface(&cache, image_buffer) {
+                    Ok(texture) => texture,
+                    Err(error) => {
+                        if let Some(frame) = &surface.video_frame {
+                            frame.reject_import(|| format!("{error:#}"));
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                };
+                command_encoder
+                    .setRenderPipelineState(&self.pipelines().bgra_surfaces_pipeline_state);
+                let headroom = self.edr_target().map_or(0., |edr| edr.headroom);
+                let packed = pixel_format == kCVPixelFormatType_ARGB2101010LEPacked;
+                let expand = surface
+                    .video_frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.sdr_to_hdr());
+                let params = [
+                    if packed { 1.0_f32 } else { 0. },
+                    if expand || packed { headroom } else { 0. },
+                ];
+                unsafe {
+                    command_encoder.setFragmentBytes_length_atIndex(
+                        ptr::NonNull::from_ref(&params).cast(),
+                        mem::size_of_val(&params),
+                        SurfaceInputIndex::Color as usize,
+                    );
+                    command_encoder.setVertexBytes_length_atIndex(
+                        ptr::NonNull::from(&texture_size).cast(),
+                        mem::size_of_val(&texture_size),
+                        SurfaceInputIndex::TextureSize as usize,
+                    );
+                    command_encoder.setFragmentTexture_atIndex(
+                        Some(&metal),
+                        SurfaceInputIndex::YTexture as usize,
+                    );
+                    command_encoder
+                        .drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::TriangleStrip,
+                            0,
+                            4,
+                            1,
+                            first_surface + index,
+                        );
+                }
+                surface_textures.push(texture);
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(frame) = &surface.video_frame
+                && let Some(yuv) = frame.yuv()
+            {
+                let result = self.draw_yuv_surface(
+                    &cache,
+                    frame,
+                    texture_size,
+                    yuv,
+                    command_encoder,
+                    first_surface + index,
+                );
+                match result {
+                    Ok(textures) => surface_textures.extend(textures),
+                    Err(error) => {
+                        frame.reject_import(|| format!("{error:#}"));
+                        return Err(error);
+                    }
+                }
+                continue;
+            }
+            command_encoder.setRenderPipelineState(&self.pipelines().surfaces_pipeline_state);
             anyhow::ensure!(
                 pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                 "unsupported surface pixel format: {pixel_format:#x}"
@@ -1220,7 +1545,7 @@ impl MetalRenderer {
                 let status = unsafe {
                     CVMetalTextureCache::create_texture_from_image(
                         None,
-                        &self.core_video_texture_cache,
+                        &cache,
                         image_buffer,
                         None,
                         format,
@@ -1277,6 +1602,225 @@ impl MetalRenderer {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn draw_yuv_surface(
+        &mut self,
+        cache: &CVMetalTextureCache,
+        frame: &video_frame::macos::Frame,
+        texture_size: Size<DevicePixels>,
+        yuv: Yuv,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        instance: usize,
+    ) -> Result<[CFRetained<CVMetalTexture>; 2]> {
+        let image: &CVPixelBuffer = frame.image_buffer();
+        let formats = match yuv.planes {
+            Planes::EightBit => [MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm],
+            Planes::TenBit => [MTLPixelFormat::R16Unorm, MTLPixelFormat::RG16Unorm],
+        };
+        let import = |plane: usize| -> Result<CFRetained<CVMetalTexture>> {
+            let mut texture = ptr::null_mut();
+            let status = unsafe {
+                CVMetalTextureCache::create_texture_from_image(
+                    None,
+                    cache,
+                    image,
+                    None,
+                    formats[plane],
+                    CVPixelBufferGetWidthOfPlane(image, plane),
+                    CVPixelBufferGetHeightOfPlane(image, plane),
+                    plane,
+                    ptr::NonNull::from(&mut texture),
+                )
+            };
+            anyhow::ensure!(
+                status == kCVReturnSuccess,
+                "importing CoreVideo plane {plane}: {status}"
+            );
+            let texture = ptr::NonNull::new(texture).context("retrieving CoreVideo plane")?;
+            Ok(unsafe { CFRetained::from_raw(texture) })
+        };
+        let textures = [import(0)?, import(1)?];
+        let planes = [
+            CVMetalTextureGetTexture(&textures[0]).context("retrieving luma texture")?,
+            CVMetalTextureGetTexture(&textures[1]).context("retrieving chroma texture")?,
+        ];
+        let hdr = yuv.color.transfer == Transfer::Pq;
+        let edr = self.edr_target();
+        let (scale, limit) = if hdr && let Some(edr) = edr {
+            let peak = [yuv.color.hdr.max_cll, yuv.color.hdr.max_luma]
+                .into_iter()
+                .find(|v| v.is_finite() && *v > 0.)
+                .unwrap_or(10_000.);
+            (peak.clamp(203., 10_000.) / 203., edr.headroom)
+        } else if hdr {
+            ((HDR_LUT_EDGE - 1) as f32, HDR_LUT_EDGE as f32)
+        } else if let Some(edr) = edr
+            && frame.sdr_to_hdr()
+        {
+            let gamma = match yuv.color.transfer {
+                Transfer::Bt1886 => 2.4,
+                Transfer::Gamma22 => 2.2,
+                Transfer::Srgb => 0.,
+                Transfer::Pq => unreachable!(),
+            };
+            (gamma, edr.headroom.min(2.))
+        } else {
+            (0., 0.)
+        };
+        let needs_lut = hdr && edr.is_none();
+        if needs_lut {
+            let transform = HdrToSdr::new(yuv.color.hdr);
+            if self
+                .hdr_lut
+                .as_ref()
+                .is_none_or(|(cached, _)| *cached != transform)
+            {
+                self.hdr_lut = Some((transform, self.make_hdr_lut(transform)?));
+            }
+        }
+        let [red, green, blue] = yuv.conversion();
+        let [dx, dy] = yuv.color.chroma_offset;
+        let [r, g, b] = match yuv.color.primaries {
+            Primaries::Bt601_525 => [
+                [0.7758929, 0.0483696, 0.01586, 0.],
+                [0.2127372, 0.9353999, 0.0667994, 0.],
+                [0.0113699, 0.0162305, 0.9173406, 0.],
+            ],
+            Primaries::Bt601_625 => [
+                [0.8586858, 0.0346562, 0.017835, 0.],
+                [0.1413142, 0.9653438, 0.0823832, 0.],
+                [0., 0., 0.8997818, 0.],
+            ],
+            Primaries::Bt709 | Primaries::Bt2020 => [[0.; 4]; 3],
+        };
+        let uniforms = [
+            red,
+            green,
+            blue,
+            [
+                -dx / CVPixelBufferGetWidth(image) as f32,
+                -dy / CVPixelBufferGetHeight(image) as f32,
+                scale,
+                limit,
+            ],
+            r,
+            g,
+            b,
+        ];
+        encoder.setRenderPipelineState(&self.pipelines().yuv_pipeline_states[usize::from(hdr)]);
+        unsafe {
+            encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from_ref(&texture_size).cast(),
+                mem::size_of_val(&texture_size),
+                SurfaceInputIndex::TextureSize as usize,
+            );
+            encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from_ref(&uniforms).cast(),
+                mem::size_of_val(&uniforms),
+                SurfaceInputIndex::Color as usize,
+            );
+            encoder
+                .setFragmentTexture_atIndex(Some(&planes[0]), SurfaceInputIndex::YTexture as usize);
+            encoder.setFragmentTexture_atIndex(
+                Some(&planes[1]),
+                SurfaceInputIndex::CbCrTexture as usize,
+            );
+            if let Some((_, lut)) = self.hdr_lut.as_ref().filter(|_| needs_lut) {
+                encoder.setFragmentTexture_atIndex(Some(lut), SurfaceInputIndex::ToneMap as usize);
+            }
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                1,
+                instance,
+            );
+        }
+        Ok(textures)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn make_hdr_lut(
+        &self,
+        transform: HdrToSdr,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let edge = HDR_LUT_EDGE;
+        let descriptor = MTLTextureDescriptor::new();
+        descriptor.setTextureType(MTLTextureType::Type3D);
+        descriptor.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::ShaderRead);
+        descriptor.setStorageMode(if self.is_unified_memory {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        });
+        unsafe {
+            descriptor.setWidth(edge);
+            descriptor.setHeight(edge);
+            descriptor.setDepth(edge);
+        }
+        let texture = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .context("allocating HDR tone map")?;
+        let data = transform.lut();
+        unsafe {
+            texture.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: edge,
+                        height: edge,
+                        depth: edge,
+                    },
+                },
+                0,
+                0,
+                ptr::NonNull::from_ref(&data[0]).cast(),
+                4 * edge,
+                4 * edge * edge,
+            );
+        }
+        Ok(texture)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn import_bgra_surface(
+        cache: &CVMetalTextureCache,
+        image: &CVPixelBuffer,
+    ) -> Result<(
+        CFRetained<CVMetalTexture>,
+        Retained<ProtocolObject<dyn MTLTexture>>,
+    )> {
+        let mut texture = ptr::null_mut();
+        let status = unsafe {
+            CVMetalTextureCache::create_texture_from_image(
+                None,
+                cache,
+                image,
+                None,
+                if CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_ARGB2101010LEPacked
+                {
+                    MTLPixelFormat::BGR10A2Unorm
+                } else {
+                    MTLPixelFormat::BGRA8Unorm
+                },
+                CVPixelBufferGetWidth(image),
+                CVPixelBufferGetHeight(image),
+                0,
+                ptr::NonNull::from(&mut texture),
+            )
+        };
+        anyhow::ensure!(
+            status == kCVReturnSuccess,
+            "creating BGRA Metal texture: status {status}"
+        );
+        let texture = ptr::NonNull::new(texture).context("retrieving BGRA CoreVideo texture")?;
+        let texture = unsafe { CFRetained::from_raw(texture) };
+        let metal = CVMetalTextureGetTexture(&texture).context("retrieving BGRA Metal texture")?;
+        Ok((texture, metal))
     }
 }
 
@@ -1358,14 +1902,15 @@ fn build_pipeline_state(
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
-    pixel_format: MTLPixelFormat,
+    target: (MTLPixelFormat, &MTLFunctionConstantValues),
     blending: bool,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let (pixel_format, constants) = target;
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
         .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
     let fragment_fn = library
-        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
+        .newFunctionWithName_constantValues_error(&NSString::from_str(fragment_fn_name), constants)
         .with_context(|| format!("locating fragment function {fragment_fn_name}"))?;
 
     let descriptor = MTLRenderPipelineDescriptor::new();
@@ -1623,6 +2168,8 @@ enum SurfaceInputIndex {
     TextureSize = 3,
     YTexture = 4,
     CbCrTexture = 5,
+    Color = 6,
+    ToneMap = 7,
 }
 
 #[repr(C)]
@@ -1851,6 +2398,330 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn video_scene(transfer: Transfer, primaries: Primaries, planes: Planes) -> Scene {
+        use objc2_core_video::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+        use video_frame::macos::{Color, Frame, Hdr10, Matrix, Range};
+
+        // SAFETY: CoreVideo exports the key for the lifetime of the process.
+        let attrs = CFDictionary::from_slices(
+            &[unsafe { kCVPixelBufferIOSurfacePropertiesKey }],
+            &[&*CFDictionary::<CFType, CFType>::empty()],
+        );
+        let mut buffer = ptr::null_mut();
+        // SAFETY: The attribute dictionary and writable output pointer outlive the call.
+        let result = unsafe {
+            CVPixelBufferCreate(
+                None,
+                16,
+                16,
+                match planes {
+                    Planes::EightBit => {
+                        objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    }
+                    Planes::TenBit => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                },
+                Some(attrs.as_opaque()),
+                ptr::NonNull::from(&mut buffer),
+            )
+        };
+        assert_eq!(result, kCVReturnSuccess);
+        // SAFETY: The successful create returns an owned buffer.
+        let buffer = unsafe { CFRetained::from_raw(ptr::NonNull::new(buffer).unwrap()) };
+        let flags = CVPixelBufferLockFlags::empty();
+        // SAFETY: The buffer is locked exclusively while filling its two planes.
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&buffer, flags),
+                kCVReturnSuccess
+            );
+            for plane in 0..2 {
+                let base = CVPixelBufferGetBaseAddressOfPlane(&buffer, plane).cast::<u8>();
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, plane);
+                for row in 0..CVPixelBufferGetHeightOfPlane(&buffer, plane) {
+                    let codes = if plane == 1 {
+                        [512; 4]
+                    } else if transfer == Transfer::Pq {
+                        [64, 509, 573, 723]
+                    } else {
+                        [64, 504, 808, 940]
+                    };
+                    for x in 0..16 {
+                        let code: u16 = codes[x / 4];
+                        let line = base.add(row * stride);
+                        match planes {
+                            Planes::EightBit => *line.add(x) = (code >> 2) as u8,
+                            Planes::TenBit => *line.cast::<u16>().add(x) = code << 6,
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                CVPixelBufferUnlockBaseAddress(&buffer, flags),
+                kCVReturnSuccess
+            );
+        }
+        let color = Color {
+            primaries,
+            matrix: if transfer == Transfer::Pq {
+                Matrix::Bt2020
+            } else {
+                Matrix::Bt709
+            },
+            transfer,
+            range: Range::Limited,
+            chroma_offset: [-0.5, 0.],
+            hdr: Hdr10 {
+                mastering_primaries: [0.; 8],
+                min_luma: 0.005,
+                max_luma: 1000.,
+                max_cll: 1000.,
+                max_fall: 400.,
+            },
+        };
+        let frame = Frame::new_yuv(buffer.clone(), color, 0., 1, Arc::default()).unwrap();
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(16.), ScaledPixels(16.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            image_buffer: buffer,
+            video_frame: Some(Arc::new(frame)),
+        });
+        scene.insert_primitive(gpui::Quad {
+            bounds: Bounds {
+                origin: Point::default(),
+                size: size(ScaledPixels(16.), ScaledPixels(4.)),
+            },
+            content_mask: ContentMask { bounds },
+            background: gpui::rgb(0x808080).into(),
+            ..Default::default()
+        });
+        scene.finish();
+        scene
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pq_video_uses_an_extended_drawable_and_restores_sdr() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, true)?;
+        renderer.update_drawable_size(size(DevicePixels(16), DevicePixels(16)));
+        let scene = video_scene(Transfer::Pq, Primaries::Bt2020, Planes::TenBit);
+        let frame = scene.surfaces[0].video_frame.as_ref().unwrap();
+        frame.set_sdr_to_hdr(true);
+        assert!(!frame.sdr_to_hdr());
+        let original = renderer.layer().unwrap().colorspace().unwrap();
+        renderer.draw_with_edr(&scene, Some(4.));
+        let layer = renderer.layer().unwrap();
+        assert_eq!(layer.pixelFormat(), MTLPixelFormat::RGBA16Float);
+        assert!(layer.wantsExtendedDynamicRangeContent());
+        assert_ne!(layer.colorspace().unwrap(), original);
+        renderer.draw_with_edr(&scene, None);
+        assert_eq!(
+            renderer.layer().unwrap().pixelFormat(),
+            MTLPixelFormat::BGRA8Unorm
+        );
+        renderer.draw_with_edr(&scene, Some(1.));
+        assert!(renderer.layer().unwrap().wantsExtendedDynamicRangeContent());
+        renderer.draw_with_edr(&Scene::default(), Some(2.));
+        assert_eq!(
+            renderer.layer().unwrap().pixelFormat(),
+            MTLPixelFormat::BGRA8Unorm
+        );
+        assert!(!renderer.layer().unwrap().wantsExtendedDynamicRangeContent());
+        assert_eq!(renderer.layer().unwrap().colorspace().unwrap(), original);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn edr_pixels(
+        renderer: &mut MetalRenderer,
+        scene: &Scene,
+        headroom: f32,
+    ) -> Result<[[half::f16; 4]; 256]> {
+        use half::f16;
+
+        let viewport = size(DevicePixels(16), DevicePixels(16));
+        renderer.update_drawable_size(viewport);
+        renderer.draw_with_edr(scene, Some(headroom));
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: Both dimensions are nonzero and match the scene.
+        unsafe {
+            descriptor.setWidth(16);
+            descriptor.setHeight(16);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::RGBA16Float);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget);
+        descriptor.setStorageMode(if renderer.is_apple_gpu {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        });
+        let texture = renderer
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .unwrap();
+        let command = renderer.render_frame(scene, &texture, viewport)?;
+        if !renderer.is_apple_gpu {
+            let blit = command.blitCommandEncoder().unwrap();
+            blit.synchronizeResource(ProtocolObject::from_ref(&*texture));
+            blit.endEncoding();
+        }
+        command.commit();
+        command.waitUntilCompleted();
+        assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
+        let mut pixels = [[f16::ZERO; 4]; 16 * 16];
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width: 16,
+                height: 16,
+                depth: 1,
+            },
+        };
+        // SAFETY: This completed RGBA16Float texture fits 16 rows of 16 half4 pixels.
+        unsafe {
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                ptr::NonNull::from(&mut pixels).cast(),
+                16 * 8,
+                region,
+                0,
+            );
+        }
+        Ok(pixels)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packed_video_retains_hdr_highlights_after_shader_processing() -> Result<()> {
+        use objc2_core_video::{CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow};
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        for (format, white) in [
+            (kCVPixelFormatType_ARGB2101010LEPacked, 769_u32 * 0x100401),
+            (kCVPixelFormatType_32BGRA, u32::MAX),
+        ] {
+            let attrs = CFDictionary::from_slices(
+                &[unsafe { kCVPixelBufferIOSurfacePropertiesKey }],
+                &[&*CFDictionary::<CFType, CFType>::empty()],
+            );
+            let mut raw = ptr::null_mut();
+            let buffer = unsafe {
+                assert_eq!(
+                    CVPixelBufferCreate(
+                        None,
+                        16,
+                        16,
+                        format,
+                        Some(attrs.as_opaque()),
+                        ptr::NonNull::from(&mut raw)
+                    ),
+                    kCVReturnSuccess
+                );
+                let buffer = CFRetained::from_raw(ptr::NonNull::new(raw).unwrap());
+                let flags = CVPixelBufferLockFlags::empty();
+                assert_eq!(
+                    CVPixelBufferLockBaseAddress(&buffer, flags),
+                    kCVReturnSuccess
+                );
+                let base = CVPixelBufferGetBaseAddress(&buffer).cast::<u8>();
+                for y in 0..16 {
+                    let row = base
+                        .add(y * CVPixelBufferGetBytesPerRow(&buffer))
+                        .cast::<u32>();
+                    for x in 0..16 {
+                        row.add(x).write(white);
+                    }
+                }
+                assert_eq!(
+                    CVPixelBufferUnlockBaseAddress(&buffer, flags),
+                    kCVReturnSuccess
+                );
+                buffer
+            };
+            let mut scene = video_scene(Transfer::Srgb, Primaries::Bt709, Planes::EightBit);
+            let frame = video_frame::macos::Frame::new(buffer.clone(), Arc::default());
+            frame.set_sdr_to_hdr(true);
+            scene.surfaces[0].video_frame = Some(Arc::new(frame));
+            scene.surfaces[0].image_buffer = buffer;
+            let pixels = edr_pixels(&mut renderer, &scene, 2.)?;
+            assert!((pixels[8 * 16][0].to_f32() - 2.).abs() < 0.02);
+            assert!((pixels[0][0].to_f32() - 0.216).abs() < 0.005);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sdr_expansion_is_opt_in_and_only_lifts_highlights() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        for (transfer, primaries, planes, gray) in [
+            (Transfer::Bt1886, Primaries::Bt709, Planes::EightBit, 0.192),
+            (
+                Transfer::Srgb,
+                Primaries::Bt601_525,
+                Planes::EightBit,
+                0.216,
+            ),
+            (
+                Transfer::Gamma22,
+                Primaries::Bt601_625,
+                Planes::TenBit,
+                0.220,
+            ),
+        ] {
+            let scene = video_scene(transfer, primaries, planes);
+            let frame = scene.surfaces[0].video_frame.as_ref().unwrap();
+            assert!(!has_hdr_video(&scene));
+            frame.set_sdr_to_hdr(true);
+            assert!(has_hdr_video(&scene));
+            for headroom in [1., 1.5, 2., 4.] {
+                let pixels = edr_pixels(&mut renderer, &scene, headroom)?;
+                let sample = |x: usize| pixels[8 * 16 + x][0].to_f32();
+                assert!(sample(1).abs() < 0.002);
+                assert!((sample(5) - gray).abs() < 0.006);
+                assert!(sample(9) > 0.65 && sample(9) < sample(13));
+                assert!((sample(13) - headroom.min(2.)).abs() < 0.012);
+                assert!((pixels[0][0].to_f32() - 0.216).abs() < 0.005);
+                assert!(renderer.layer().unwrap().wantsExtendedDynamicRangeContent());
+                let capture = renderer.render_to_image(&scene)?;
+                assert!(capture[(5, 8)][0].abs_diff(128) <= 1);
+            }
+            renderer.draw_with_edr(&scene, None);
+            assert!(!renderer.layer().unwrap().wantsExtendedDynamicRangeContent());
+            frame.set_sdr_to_hdr(false);
+            renderer.draw_with_edr(&scene, Some(2.));
+            assert!(!renderer.layer().unwrap().wantsExtendedDynamicRangeContent());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pq_highlights_follow_headroom_while_ui_and_capture_stay_sdr() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let scene = video_scene(Transfer::Pq, Primaries::Bt2020, Planes::TenBit);
+        for headroom in [4., 2., 1., 4.] {
+            let pixels = edr_pixels(&mut renderer, &scene, headroom)?;
+            let luma = |x: usize| pixels[8 * 16 + x][0].to_f32();
+            assert!(luma(1) < 0.001);
+            assert!((luma(5) - 100. / 203.).abs() < 0.01);
+            if headroom >= 2. {
+                assert!((luma(9) - 1.).abs() < 0.015);
+            }
+            assert!((luma(13) - headroom).abs() < 0.04);
+            assert!((pixels[0][0].to_f32() - 0.216).abs() < 0.005);
+            let capture = renderer.render_to_image(&scene)?;
+            assert!(capture[(0, 0)][0].abs_diff(128) <= 1);
+            assert!(capture[(13, 8)][0] > 240);
+            assert!(renderer.layer().unwrap().wantsExtendedDynamicRangeContent());
+        }
+        Ok(())
+    }
+
     #[test]
     fn render_core_video_surface() {
         let surface_properties_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
@@ -1901,6 +2772,8 @@ mod tests {
             bounds,
             content_mask: ContentMask { bounds },
             image_buffer: image_buffer.clone(),
+            #[cfg(target_os = "macos")]
+            video_frame: None,
         });
         drop(image_buffer);
         scene.finish();

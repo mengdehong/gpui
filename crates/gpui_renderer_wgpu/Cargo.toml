@@ -27,7 +27,7 @@ headless-renderer = ["gpui/headless-renderer", "dep:image"]
 gpui.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
-cosmic-text = "0.19.0"
+cosmic-text = { git = "https://github.com/pop-os/cosmic-text.git", rev = "8195b1160ea3aaa7c0fd1b079158de808dc027fb" }
 etagere.workspace = true
 itertools.workspace = true
 image = { workspace = true, optional = true }
@@ -56,6 +56,12 @@ wgpu = { workspace = true, default-features = true }
 js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 wgpu = { workspace = true, features = ["webgl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+glow = "0.18"
+libc.workspace = true
+video-frame.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

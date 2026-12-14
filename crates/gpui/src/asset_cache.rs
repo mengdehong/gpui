@@ -24,6 +24,14 @@ enum CachedLoadState<T> {
 
 impl<T: Clone + Send + 'static> CachedLoad<T> {
     pub(crate) fn new(future: impl Future<Output = T> + Send + 'static, cx: &App) -> Self {
+        Self::with_completion(future, None::<fn(&T, &mut App)>, cx)
+    }
+
+    pub(crate) fn with_completion(
+        future: impl Future<Output = T> + Send + 'static,
+        on_completion: Option<impl FnOnce(&T, &mut App) + 'static>,
+        cx: &App,
+    ) -> Self {
         let state = Rc::new(RefCell::new(CachedLoadState::Loading(FxHashSet::default())));
         let task = cx.background_executor().spawn(future);
         let task = cx.spawn({
@@ -33,12 +41,16 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
                 let Some(state) = state.upgrade() else {
                     return;
                 };
+                let callback = on_completion.map(|callback| (callback, result.clone()));
                 let previous =
                     mem::replace(&mut *state.borrow_mut(), CachedLoadState::Loaded(result));
                 let CachedLoadState::Loading(views) = previous else {
                     unreachable!("a cached load completes only once");
                 };
                 cx.update(|cx| {
+                    if let Some((callback, result)) = callback {
+                        callback(&result, cx);
+                    }
                     for view in views {
                         cx.notify(view);
                     }

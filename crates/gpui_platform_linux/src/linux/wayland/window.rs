@@ -4,7 +4,7 @@ use std::{
     ops::Range,
     ptr::NonNull,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::Instant,
 };
 
@@ -35,6 +35,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use gpui::ActivityGuard;
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
@@ -46,6 +47,7 @@ use gpui::{
     popup::PopupOptions,
     px, size,
 };
+use gpui_util::ResultExt as _;
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
 #[derive(Default)]
@@ -101,6 +103,8 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+type PendingIdleInhibitor = Weak<Mutex<Option<ActivityGuard>>>;
+
 pub struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
@@ -114,6 +118,7 @@ pub struct WaylandWindowState {
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
     outputs: FxHashMap<ObjectId, Output>,
+    pending_idle_inhibitors: Option<Vec<PendingIdleInhibitor>>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
@@ -122,7 +127,7 @@ pub struct WaylandWindowState {
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
-    decorations: WindowDecorations,
+    client_decorated: bool,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
     maximized: bool,
@@ -591,6 +596,22 @@ pub struct WaylandWindowStatePtr {
 }
 
 impl WaylandWindowState {
+    fn create_idle_inhibitor(&self) -> Option<ActivityGuard> {
+        let manager = self.globals.idle_inhibit_manager.as_ref()?;
+        let backend = self.surface.backend().upgrade()?;
+        let inhibitor = manager.create_inhibitor(&self.surface, &self.globals.qh, ());
+        if !inhibitor.is_alive() {
+            return None;
+        }
+        backend.flush().log_err();
+        Some(ActivityGuard::new(move || {
+            if let Some(backend) = inhibitor.backend().upgrade() {
+                inhibitor.destroy();
+                backend.flush().log_err();
+            }
+        }))
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
@@ -661,12 +682,13 @@ impl WaylandWindowState {
             viewport,
             globals,
             outputs: FxHashMap::default(),
+            pending_idle_inhibitors: Some(Vec::new()),
             display: None,
             renderer: Some(renderer),
             bounds,
             scale: 1.0,
             input_handler: None,
-            decorations: WindowDecorations::Client,
+            client_decorated: true,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
             maximized: false,
@@ -692,8 +714,7 @@ impl WaylandWindowState {
     }
 
     pub fn is_transparent(&self) -> bool {
-        self.decorations == WindowDecorations::Client
-            || self.background_appearance != WindowBackgroundAppearance::Opaque
+        self.client_decorated || self.background_appearance != WindowBackgroundAppearance::Opaque
     }
 
     fn update_subpixel_layout(&mut self) {
@@ -731,9 +752,10 @@ impl WaylandWindowState {
     }
 
     pub fn inset(&self) -> Pixels {
-        match self.decorations {
-            WindowDecorations::Server => px(0.0),
-            WindowDecorations::Client => self.client_inset.unwrap_or(px(0.0)),
+        if self.client_decorated {
+            self.client_inset.unwrap_or(px(0.0))
+        } else {
+            px(0.0)
         }
     }
 }
@@ -1028,7 +1050,19 @@ impl WaylandWindowStatePtr {
     pub fn frame_callback_fired(&self, signal_at: Option<Instant>) {
         // Another wl_surface commit may have carried this callback while a retry
         // timer owned the render-loop wakeup.
-        self.state.borrow_mut().pending_frame_callback = None;
+        {
+            let mut state = self.state.borrow_mut();
+            state.pending_frame_callback = None;
+            if matches!(
+                state.presentation,
+                PresentationState::Presented | PresentationState::RetryAfterPresent
+            ) && let Some(pending) = state.pending_idle_inhibitors.take()
+            {
+                for guard in pending.into_iter().filter_map(|guard| guard.upgrade()) {
+                    *guard.lock().unwrap() = state.create_idle_inhibitor();
+                }
+            }
+        }
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
             self.frame(signal_at, FrameRequestSource::NativeCallback);
         }
@@ -1212,7 +1246,7 @@ impl WaylandWindowStatePtr {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
             match mode {
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
-                    self.state.borrow_mut().decorations = WindowDecorations::Server;
+                    self.state.borrow_mut().client_decorated = false;
                     let callback = self.callbacks.borrow_mut().appearance_changed.take();
                     if let Some(mut fun) = callback {
                         fun();
@@ -1220,7 +1254,7 @@ impl WaylandWindowStatePtr {
                     }
                 }
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
-                    self.state.borrow_mut().decorations = WindowDecorations::Client;
+                    self.state.borrow_mut().client_decorated = true;
                     // Update background to be transparent
                     let callback = self.callbacks.borrow_mut().appearance_changed.take();
                     if let Some(mut fun) = callback {
@@ -1960,6 +1994,19 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().visibility
     }
 
+    fn prevent_idle_while_visible(&self) -> Option<ActivityGuard> {
+        let mut state = self.borrow_mut();
+        state.globals.idle_inhibit_manager.as_ref()?;
+        let Some(pending_idle_inhibitors) = state.pending_idle_inhibitors.as_mut() else {
+            return state.create_idle_inhibitor();
+        };
+
+        let pending = Arc::new(Mutex::new(None));
+        pending_idle_inhibitors.retain(|guard| guard.strong_count() != 0);
+        pending_idle_inhibitors.push(Arc::downgrade(&pending));
+        Some(ActivityGuard::new(move || drop(pending)))
+    }
+
     fn is_hovered(&self) -> bool {
         self.borrow().hovered
     }
@@ -2242,33 +2289,30 @@ impl PlatformWindow for WaylandWindow {
 
     fn window_decorations(&self) -> Decorations {
         let state = self.borrow();
-        match state.decorations {
-            WindowDecorations::Server => Decorations::Server,
-            WindowDecorations::Client => Decorations::Client {
+        if state.client_decorated {
+            Decorations::Client {
                 tiling: state.tiling,
-            },
+            }
+        } else {
+            Decorations::Server
         }
     }
 
     fn request_decorations(&self, decorations: WindowDecorations) {
-        let mut state = self.borrow_mut();
-        match state.surface_state.decoration().as_ref() {
-            Some(decoration) => {
-                decoration.set_mode(decorations.to_xdg());
-                state.decorations = decorations;
-                update_window(state);
+        use zxdg_toplevel_decoration_v1::Mode;
+
+        let state = self.borrow();
+        if let Some(decoration) = state.surface_state.decoration() {
+            match decorations {
+                WindowDecorations::Client => decoration.set_mode(Mode::ClientSide),
+                WindowDecorations::Server => decoration.set_mode(Mode::ServerSide),
+                WindowDecorations::Automatic => decoration.unset_mode(),
             }
-            None => {
-                if matches!(decorations, WindowDecorations::Server) {
-                    log::info!(
-                        "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
-                    );
-                }
-                state.decorations = WindowDecorations::Client;
-                update_window(state);
-            }
+        } else if decorations == WindowDecorations::Server {
+            log::info!(
+                "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
+            );
         }
-        self.0.request_redraw();
     }
 
     fn window_controls(&self) -> WindowControls {
@@ -2457,8 +2501,7 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
 
     // Client decorations include transparent shadows and antialiased corners,
     // so don't promise the compositor an opaque region.
-    if state.background_appearance == WindowBackgroundAppearance::Opaque
-        && state.decorations == WindowDecorations::Server
+    if state.background_appearance == WindowBackgroundAppearance::Opaque && !state.client_decorated
     {
         region.add(
             area.origin.x,
@@ -2520,19 +2563,6 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     }
 
     region.destroy();
-}
-
-pub(crate) trait WindowDecorationsExt {
-    fn to_xdg(self) -> zxdg_toplevel_decoration_v1::Mode;
-}
-
-impl WindowDecorationsExt for WindowDecorations {
-    fn to_xdg(self) -> zxdg_toplevel_decoration_v1::Mode {
-        match self {
-            WindowDecorations::Client => zxdg_toplevel_decoration_v1::Mode::ClientSide,
-            WindowDecorations::Server => zxdg_toplevel_decoration_v1::Mode::ServerSide,
-        }
-    }
 }
 
 pub(crate) trait ResizeEdgeWaylandExt {

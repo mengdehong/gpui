@@ -37,6 +37,7 @@ use gpui_util::{
 #[cfg(any(test, feature = "test-support"))]
 pub use headless_app_context::*;
 use http_client::{HttpClient, Url};
+pub use render_scope::RenderScope;
 use smallvec::SmallVec;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_app::*;
@@ -73,6 +74,7 @@ mod context;
 mod entity_map;
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
+mod render_scope;
 #[cfg(any(test, feature = "test-support"))]
 mod test_app;
 #[cfg(any(test, feature = "test-support"))]
@@ -1026,6 +1028,7 @@ pub struct App {
     // callbacks are marked cancelled at this point as this will also shutdown
     // the tokio runtime. As any task attempting to spawn a blocking tokio task,
     // might panic.
+    pub(crate) render_scope: RenderScope,
     pub(crate) globals_by_type: TypeIdHashMap<Box<dyn Any>>,
 
     // assets
@@ -1129,6 +1132,7 @@ impl App {
                 loading_assets: Default::default(),
                 asset_source,
                 http_client,
+                render_scope: RenderScope::default(),
                 globals_by_type: Default::default(),
                 entities,
                 new_entity_observers: SubscriberSet::new(),
@@ -1774,6 +1778,9 @@ impl App {
         if self.quitting {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
+        if self.windows.is_empty() && self.platform.opening_initial_window() {
+            return Task::ready(self.open_window_sync(options, build_root_view));
+        }
         self.spawn(async move |cx: &mut AsyncApp| {
             cx.update(|cx| {
                 if cx.quitting {
@@ -1814,6 +1821,9 @@ impl App {
                     // where DispatchTree::root_node_id asserts on empty nodes
                     let clear = window.draw(cx);
                     clear.clear(cx);
+                    if cx.platform.opening_initial_window() {
+                        window.present_if_needed();
+                    }
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));
@@ -2451,7 +2461,7 @@ impl App {
                     for window in self.windows.values_mut().flatten() {
                         window.reap_dropped_images();
                         if window.invalidator.is_dirty()
-                            || window.needs_present.get()
+                            || window.has_drawn_frame_to_present()
                             || !window.next_frame_callbacks.borrow().is_empty()
                         {
                             window.platform_window.schedule_frame();
@@ -2802,17 +2812,17 @@ impl App {
     /// Access the global of the given type. Panics if a global for that type has not been assigned.
     #[track_caller]
     pub fn global<G: Global>(&self) -> &G {
-        self.globals_by_type
-            .get(&TypeId::of::<G>())
-            .map(|any_state| any_state.downcast_ref::<G>().unwrap())
+        self.try_global::<G>()
             .unwrap_or_else(|| panic!("no state of type {} exists", type_name::<G>()))
     }
 
     /// Access the global of the given type if a value has been assigned.
     pub fn try_global<G: Global>(&self) -> Option<&G> {
-        self.globals_by_type
-            .get(&TypeId::of::<G>())
-            .map(|any_state| any_state.downcast_ref::<G>().unwrap())
+        self.render_scope.get().or_else(|| {
+            self.globals_by_type
+                .get(&TypeId::of::<G>())
+                .and_then(|state| state.downcast_ref())
+        })
     }
 
     /// Access the global of the given type mutably. Panics if a global for that type has not been assigned.
@@ -3422,6 +3432,28 @@ impl App {
         self.asset_entry::<A>(source).get()
     }
 
+    #[allow(missing_docs)]
+    pub fn peek_asset<A: Asset>(&self, source: &A::Source) -> Option<A::Output> {
+        self.loading_assets
+            .get(&(TypeId::of::<A>(), hash(source)))?
+            .downcast_ref::<CachedLoad<A::Output>>()?
+            .get()
+    }
+
+    #[allow(missing_docs)]
+    pub fn load_asset_with_completion<A: Asset>(
+        &mut self,
+        source: &A::Source,
+        on_completion: impl FnOnce(&A::Output, &mut App) + 'static,
+    ) {
+        let asset_id = (TypeId::of::<A>(), hash(source));
+        if !self.loading_assets.contains_key(&asset_id) {
+            let future = A::load(source.clone(), self);
+            let entry = CachedLoad::with_completion(future, Some(on_completion), self);
+            self.loading_assets.insert(asset_id, Box::new(entry));
+        }
+    }
+
     pub(crate) fn asset_entry<A: Asset>(&mut self, source: &A::Source) -> &CachedLoad<A::Output> {
         let asset_id = (TypeId::of::<A>(), hash(source));
         if !self.loading_assets.contains_key(&asset_id) {
@@ -3488,6 +3520,32 @@ impl App {
     /// Returns `true` if the platform file picker supports selecting a mix of files and directories.
     pub fn can_select_mixed_files_and_dirs(&self) -> bool {
         self.platform.can_select_mixed_files_and_dirs()
+    }
+
+    #[allow(missing_docs)]
+    pub fn present_video_image(
+        &mut self,
+        previous: &RenderImage,
+        next: &RenderImage,
+        window: &mut Window,
+    ) -> bool {
+        if self.window_update_stack.len() > 1
+            || previous.video_frame().is_none()
+            || next.video_frame().is_none()
+            || previous.size(0) != next.size(0)
+        {
+            return false;
+        }
+        let Ok(mut changed) = window.replace_video_image(previous, next) else {
+            return false;
+        };
+        for other in self.windows.values_mut().flatten() {
+            match other.replace_video_image(previous, next) {
+                Ok(replaced) => changed |= replaced,
+                Err(_) => return false,
+            }
+        }
+        changed
     }
 
     /// Removes an image from the sprite atlas on all windows.
@@ -4124,6 +4182,25 @@ mod test {
                 assert_eq!(Some(display.id()), window.display_id());
             })
             .expect("window exists");
+    }
+
+    #[gpui::test]
+    fn open_window_presents_only_the_initial_window_inline(cx: &mut TestAppContext) {
+        use futures::FutureExt;
+
+        cx.test_platform().opening_initial_window.set(true);
+        cx.update(|cx| {
+            let open = |cx: &mut crate::App| {
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
+            };
+            let first = open(cx).now_or_never().unwrap().unwrap();
+            first
+                .update(cx, |_, window, _| assert!(!window.needs_present()))
+                .unwrap();
+            assert!(open(cx).now_or_never().is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
     }
 
     #[gpui::test]

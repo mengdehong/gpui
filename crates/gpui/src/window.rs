@@ -18,18 +18,20 @@ use crate::{
     MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
+    prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
-use crate::interactive::TouchEvent;
+use crate::interactive::{ScrollDelta, ScrollEvent, TouchEvent};
+use crate::scroll_acceleration::WheelAcceleration;
+use crate::{ActivityGuard, RenderScope};
 use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
 use futures::channel::oneshot;
@@ -754,7 +756,10 @@ impl<M: Focusable + EventEmitter<DismissEvent> + Render> ManagedView for M {}
 /// Emitted by implementers of [`ManagedView`] to indicate the view should be dismissed, such as when a view is presented as a modal.
 pub struct DismissEvent;
 
-type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
+pub(crate) struct FrameCallback {
+    callback: Box<dyn FnOnce(&mut Window, &mut App)>,
+    bypass_inactive_throttle: bool,
+}
 
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
@@ -868,6 +873,11 @@ pub struct Hitbox {
 }
 
 impl Hitbox {
+    /// Checks whether the mouse is over this hitbox, even after a keyboard event.
+    pub fn is_hovered_ignoring_last_input(&self, window: &Window) -> bool {
+        self.id.is_hovered_ignoring_last_input(window)
+    }
+
     /// Checks if the hitbox is currently hovered. Returns `false` during keyboard input modality
     /// so that keyboard navigation suppresses hover highlights. Except when handling
     /// `ScrollEvent`, this is typically what you want when determining whether to handle mouse
@@ -995,6 +1005,7 @@ pub(crate) struct TooltipBounds {
 pub(crate) struct TooltipRequest {
     id: TooltipId,
     tooltip: AnyTooltip,
+    render_scope: RenderScope,
 }
 
 /// The ids of the elements being drawn, root first, with the hash of every
@@ -1048,6 +1059,7 @@ pub(crate) struct DeferredDraw {
     parent_node: DispatchNodeId,
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
+    render_scope: RenderScope,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
     element: Option<AnyElement>,
@@ -1535,6 +1547,12 @@ impl WindowGlyphCache {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presentation {
+    Scene,
+    Video,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1554,6 +1572,7 @@ pub struct Window {
     /// Whether the platform window can show subpixel text, read once per frame because some
     /// platforms borrow or lock the window to answer.
     can_use_subpixel_rendering: bool,
+    glyph_translation: TransformationMatrix,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
@@ -1565,6 +1584,7 @@ pub struct Window {
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
+    pub(crate) render_scope: RenderScope,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
@@ -1584,6 +1604,7 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    frame_time: Instant,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
@@ -1603,7 +1624,7 @@ pub struct Window {
     pub(crate) visibility_observers:
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
-    pub(crate) needs_present: Rc<Cell<bool>>,
+    pending_presentation: Rc<Cell<Option<Presentation>>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -1613,6 +1634,7 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    wheel_acceleration: WheelAcceleration,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -1690,7 +1712,7 @@ impl FramePacer {
 
 fn minimum_frame_interval(
     should_throttle: bool,
-    inactive_without_high_rate_input: bool,
+    should_throttle_inactive: bool,
     inactive_frame_interval: Option<Duration>,
     low_power_frame_interval: Option<Duration>,
     thermal_frame_interval: Option<Duration>,
@@ -1702,7 +1724,7 @@ fn minimum_frame_interval(
     }
 
     [
-        inactive_frame_interval.filter(|_| inactive_without_high_rate_input),
+        inactive_frame_interval.filter(|_| should_throttle_inactive),
         low_power_frame_interval.filter(|_| power_mode == crate::PowerMode::LowPower),
         thermal_frame_interval.filter(|_| {
             matches!(
@@ -2058,13 +2080,15 @@ impl Window {
         #[cfg(feature = "profiler")]
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
-        let needs_present = Rc::new(Cell::new(false));
+        let pending_presentation = Rc::new(Cell::new(None::<Presentation>));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
 
-        platform_window
-            .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
+        if !cfg!(windows) || window_decorations.is_some() {
+            platform_window
+                .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
+        }
         platform_window.set_background_appearance(window_background);
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
@@ -2219,7 +2243,7 @@ impl Window {
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
             let active = active.clone();
-            let needs_present = needs_present.clone();
+            let pending_presentation = pending_presentation.clone();
             let scene_animation_interval = scene_animation_interval.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
@@ -2286,19 +2310,24 @@ impl Window {
                     || force_render
                     || has_next_frame_callbacks
                     || request_frame_options.require_presentation
-                    || needs_present.get()
+                    || pending_presentation.get().is_some()
                     || high_rate_input;
                 let has_frame_demand =
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
                 let should_throttle = !request_frame_options.require_presentation;
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                let should_throttle_inactive = should_throttle
+                    && !active.get()
+                    && !high_rate_input
+                    && !next_frame_callbacks
+                        .borrow()
+                        .iter()
+                        .any(|frame| frame.bypass_inactive_throttle);
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
                     should_throttle,
-                    inactive_without_high_rate_input,
+                    should_throttle_inactive,
                     inactive_frame_interval,
                     low_power_frame_interval,
                     thermal_frame_interval,
@@ -2347,7 +2376,7 @@ impl Window {
                             && animation_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::AnimationFrameRateLimit
-                        } else if inactive_without_high_rate_input
+                        } else if should_throttle_inactive
                             && inactive_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::InactiveFrameRateLimit
@@ -2367,7 +2396,7 @@ impl Window {
                     handle
                         .update(&mut cx, |_, window, cx| {
                             for callback in pending_next_frame_callbacks {
-                                callback(window, cx);
+                                (callback.callback)(window, cx);
                             }
                         })
                         .with_context(|| {
@@ -2380,10 +2409,11 @@ impl Window {
                 }
 
                 let should_draw = invalidator.is_dirty() || force_render;
-                let needs_present = request_frame_options.require_presentation
-                    || needs_present.get()
+                let requires_scene_presentation = request_frame_options.require_presentation
                     || scene_animation_interval.get().is_some()
                     || high_rate_input;
+                let needs_present =
+                    requires_scene_presentation || pending_presentation.get().is_some();
                 if should_draw {
                     measure("frame duration", || {
                         handle
@@ -2399,7 +2429,7 @@ impl Window {
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 window.advance_scene_animations(cx);
-                                window.present();
+                                window.present(Presentation::Scene);
                                 arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
@@ -2411,10 +2441,18 @@ impl Window {
                             .log_err();
                     })
                 } else if needs_present {
+                    let presentation = if !requires_scene_presentation
+                        && !has_next_frame_callbacks
+                        && pending_presentation.get() == Some(Presentation::Video)
+                    {
+                        Presentation::Video
+                    } else {
+                        Presentation::Scene
+                    };
                     handle
                         .update(&mut cx, |_, window, cx| {
                             window.advance_scene_animations(cx);
-                            window.present();
+                            window.present(presentation);
                         })
                         .with_context(|| {
                             format!("presenting frame for window {:?}", handle.window_id())
@@ -2461,6 +2499,20 @@ impl Window {
             }
         }));
         invalidator.set_platform_waker(platform_window.frame_waker());
+        platform_window.on_fullscreen_transition_completed(Rc::new({
+            let cx = cx.to_async();
+            move || {
+                handle
+                    .update(&mut cx.clone(), |_, window, _| window.refresh())
+                    .with_context(|| {
+                        format!(
+                            "handling fullscreen transition for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err();
+            }
+        }));
         platform_window.on_visual_viewport_changed(Box::new({
             let mut cx = cx.to_async();
             move || {
@@ -2767,6 +2819,7 @@ impl Window {
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             can_use_subpixel_rendering,
+            glyph_translation: TransformationMatrix::unit(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
@@ -2774,6 +2827,7 @@ impl Window {
             root: None,
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
+            render_scope: RenderScope::default(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
@@ -2789,6 +2843,7 @@ impl Window {
             next_native_view_id: 0,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
+            frame_time: Instant::now(),
             dirty_views: FxHashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
@@ -2807,12 +2862,13 @@ impl Window {
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
-            needs_present,
+            pending_presentation,
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
+            wheel_acceleration: WheelAcceleration::default(),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -2911,7 +2967,7 @@ impl Window {
                 .retain(|callback| callback(visibility, self, cx));
         }
         #[cfg(feature = "profiler")]
-        if self.invalidator.is_dirty() || self.needs_present.get() {
+        if self.invalidator.is_dirty() || self.needs_present() {
             profiler::journal::record_frame_pending(
                 self.handle.window_id(),
                 self.window_profiler.now(),
@@ -2969,7 +3025,7 @@ impl Window {
             "cursor_style": self.rendered_frame.cursor_style(self),
             "frame": {
                 "dirty": self.invalidator.is_dirty(),
-                "needs_present": self.needs_present.get(),
+                "needs_present": self.needs_present(),
                 "refreshing": self.refreshing,
                 "next_frame_callbacks": self.next_frame_callbacks.borrow().len(),
             },
@@ -2991,6 +3047,11 @@ impl Window {
     /// visible here.
     pub fn is_visible(&self) -> bool {
         self.visibility.is_visible()
+    }
+
+    #[expect(missing_docs)]
+    pub fn prevent_idle_while_visible(&self) -> Option<ActivityGuard> {
+        self.platform_window.prevent_idle_while_visible()
     }
 
     /// Registers a callback to be invoked when the window's visibility changes.
@@ -3403,7 +3464,18 @@ impl Window {
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
-        RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        self.schedule_next_frame(callback, false);
+    }
+
+    fn schedule_next_frame(
+        &self,
+        callback: impl FnOnce(&mut Window, &mut App) + 'static,
+        bypass_inactive_throttle: bool,
+    ) {
+        RefCell::borrow_mut(&self.next_frame_callbacks).push(FrameCallback {
+            callback: Box::new(callback),
+            bypass_inactive_throttle,
+        });
         self.platform_window.schedule_frame();
         // Next-frame callbacks create frame demand without dirtying the
         // window, so the platform's frame source must be woken explicitly.
@@ -3423,8 +3495,17 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
+        self.schedule_animation_frame(false);
+    }
+
+    #[expect(missing_docs)]
+    pub fn request_animation_frame_while_inactive(&self) {
+        self.schedule_animation_frame(true);
+    }
+
+    fn schedule_animation_frame(&self, bypass_inactive_throttle: bool) {
         let entity = self.current_view();
-        self.on_next_frame(move |_, cx| cx.notify(entity));
+        self.schedule_next_frame(move |_, cx| cx.notify(entity), bypass_inactive_throttle);
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -3441,7 +3522,7 @@ impl Window {
         let callbacks = self.next_frame_callbacks.take();
         let count = callbacks.len();
         for callback in callbacks {
-            callback(self, cx);
+            (callback.callback)(self, cx);
         }
         count
     }
@@ -3622,6 +3703,11 @@ impl Window {
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()
+    }
+
+    #[expect(missing_docs)]
+    pub fn is_fullscreen_transitioning(&self) -> bool {
+        self.platform_window.is_fullscreen_transitioning()
     }
 
     /// Returns whether the window is currently in simple (borderless) fullscreen,
@@ -4219,10 +4305,17 @@ impl Window {
         self.capslock
     }
 
+    /// The monotonic time captured when drawing the current frame began.
+    /// Use this to sample animations at a common instant across paint callbacks.
+    pub fn frame_time(&self) -> Instant {
+        self.frame_time
+    }
+
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        self.frame_time = Instant::now();
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -4274,6 +4367,7 @@ impl Window {
                 let scale_factor = self.scale_factor;
                 self.sprite_atlas.remove_where(&mut |key| match key {
                     AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
+                    AtlasKey::OutlinedGlyph(params) => params.glyph.scale_factor != scale_factor,
                     AtlasKey::Svg(_) => true,
                     AtlasKey::Image(_) => false,
                 });
@@ -4391,7 +4485,7 @@ impl Window {
         if self.focus != focus_before_listeners {
             self.refresh();
         }
-        self.needs_present.set(true);
+        self.pending_presentation.set(Some(Presentation::Scene));
 
         #[cfg(feature = "profiler")]
         {
@@ -4428,13 +4522,26 @@ impl Window {
         self.invalidator.replace_views(views);
     }
 
+    pub(crate) fn needs_present(&self) -> bool {
+        self.pending_presentation.get().is_some()
+    }
+
+    pub(crate) fn has_drawn_frame_to_present(&self) -> bool {
+        self.pending_presentation.get() == Some(Presentation::Scene)
+    }
+
     #[profiling::function]
-    fn present(&mut self) {
+    fn present(&mut self, presentation: Presentation) {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        self.platform_window.draw(&self.rendered_frame.scene);
+        match presentation {
+            Presentation::Scene => self.platform_window.draw(&self.rendered_frame.scene),
+            Presentation::Video => self
+                .platform_window
+                .draw_video_frame(&self.rendered_frame.scene),
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -4444,15 +4551,14 @@ impl Window {
                 || self.scene_animation_interval.get().is_some(),
             self.scene_animation_interval.get().is_some(),
         );
-        self.needs_present.set(false);
+        self.pending_presentation.set(None);
         profiling::finish_frame!();
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
-    #[cfg(all(test, feature = "profiler"))]
-    pub fn present_if_needed(&mut self) {
-        if self.needs_present.get() {
-            self.present();
+    pub(crate) fn present_if_needed(&mut self) {
+        if self.needs_present() {
+            self.present(Presentation::Scene);
         }
     }
 
@@ -4639,7 +4745,9 @@ impl Window {
                 log::error!("Unexpectedly absent TooltipRequest");
                 continue;
             };
-            let mut element = tooltip_request.tooltip.view.clone().into_any_element();
+            let mut element = tooltip_request
+                .render_scope
+                .wrap(tooltip_request.tooltip.view.clone());
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
 
@@ -4746,15 +4854,23 @@ impl Window {
                 if let Some(mut element) = element {
                     let content_mask =
                         self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                    let scope = self.next_frame.deferred_draws[deferred_draw_ix]
+                        .render_scope
+                        .clone();
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                        self.with_rendered_view(current_view, |window| {
-                            window.with_rem_size(Some(rem_size), |window| {
-                                window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
-                                    });
+                        scope.enter(self, cx, |window, cx| {
+                            window.with_rendered_view(current_view, |window| {
+                                window.with_rem_size(Some(rem_size), |window| {
+                                    window.with_absolute_element_offset(
+                                        absolute_offset,
+                                        |window| {
+                                            window.with_content_mask(content_mask, |window| {
+                                                element.prepaint(window, cx);
+                                            });
+                                        },
+                                    );
                                 });
-                            });
+                            })
                         });
                     });
                     self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
@@ -4803,13 +4919,18 @@ impl Window {
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                    self.with_rendered_view(deferred_draw.current_view, |window| {
-                        window.with_content_mask(content_mask, |window| {
-                            window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                element.paint(window, cx);
-                            });
+                    deferred_draw
+                        .render_scope
+                        .clone()
+                        .enter(self, cx, |window, cx| {
+                            window.with_rendered_view(deferred_draw.current_view, |window| {
+                                window.with_content_mask(content_mask, |window| {
+                                    window.with_rem_size(Some(deferred_draw.rem_size), |window| {
+                                        element.paint(window, cx);
+                                    });
+                                })
+                            })
                         })
-                    })
                 });
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
@@ -4880,6 +5001,7 @@ impl Window {
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
+                    render_scope: deferred_draw.render_scope.clone(),
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
@@ -5002,9 +5124,11 @@ impl Window {
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
-        self.next_frame
-            .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+        self.next_frame.tooltip_requests.push(Some(TooltipRequest {
+            id,
+            tooltip,
+            render_scope: self.render_scope.clone(),
+        }));
         id
     }
 
@@ -5368,6 +5492,7 @@ impl Window {
             parent_node,
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
+            render_scope: self.render_scope.clone(),
             content_mask,
             rem_size: self.rem_size(),
             priority,
@@ -5705,6 +5830,53 @@ impl Window {
         });
     }
 
+    /// Adds a logical-pixel offset to glyph fills, outlines, and emoji painted by `f`.
+    /// The offset moves the glyph sprites after rasterization, so callers can keep glyph origins
+    /// fixed for caching. The content mask remains in window coordinates.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_glyph_translation<R>(
+        &mut self,
+        translation: Point<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let previous_translation = self.glyph_translation;
+        self.glyph_translation =
+            previous_translation.translate(translation.scale(self.scale_factor()));
+        let result = f(self);
+        self.glyph_translation = previous_translation;
+        result
+    }
+
+    /// Paints with `f` and appends the clipped bounds of the resulting sprites in logical pixels.
+    pub fn with_sprite_bounds(
+        &mut self,
+        output: &mut Vec<Bounds<Pixels>>,
+        f: impl FnOnce(&mut Self),
+    ) {
+        use crate::{Primitive, scene::PaintOperation};
+
+        let first = self.next_frame.scene.paint_operations.len();
+        f(self);
+
+        let scale = self.scale_factor();
+        for operation in &self.next_frame.scene.paint_operations[first..] {
+            let PaintOperation::Primitive(primitive) = operation else {
+                continue;
+            };
+            let visible = match primitive {
+                Primitive::MonochromeSprite(sprite) => sprite.color.a > 0.,
+                Primitive::SubpixelSprite(sprite) => sprite.color.a > 0.,
+                Primitive::PolychromeSprite(sprite) => sprite.opacity > 0.,
+                _ => false,
+            };
+            if visible {
+                output.push(primitive.clipped_bounds().map(|value| px(value.0 / scale)));
+            }
+        }
+    }
+
     /// Paints a monochrome (non-emoji) glyph into the scene for the next frame at the current z-index.
     ///
     /// The y component of the origin is the baseline of the glyph.
@@ -5740,6 +5912,16 @@ impl Window {
         }
     }
 
+    fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
+        self.can_use_subpixel_rendering
+            && match self.text_rendering_mode.get() {
+                TextRenderingMode::PlatformDefault => self
+                    .text_system()
+                    .recommended_rendering_mode(font_id, font_size),
+                mode @ (TextRenderingMode::Subpixel | TextRenderingMode::Grayscale) => mode,
+            } == TextRenderingMode::Subpixel
+    }
+
     pub(crate) fn paint_glyph_with_state(
         &mut self,
         state: &mut GlyphPaintState,
@@ -5751,13 +5933,7 @@ impl Window {
     ) -> Result<()> {
         if state.resolved_font != Some((font_id, font_size)) {
             state.resolved_font = Some((font_id, font_size));
-            state.subpixel_rendering = self.can_use_subpixel_rendering
-                && match self.text_rendering_mode.get() {
-                    TextRenderingMode::PlatformDefault => self
-                        .text_system()
-                        .recommended_rendering_mode(font_id, font_size),
-                    mode @ (TextRenderingMode::Subpixel | TextRenderingMode::Grayscale) => mode,
-                } == TextRenderingMode::Subpixel;
+            state.subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
         }
         if state.raw_color != Some(color) {
             state.raw_color = Some(color);
@@ -5767,17 +5943,7 @@ impl Window {
         let scale_factor = self.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
 
-        let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
-                / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
-                / SUBPIXEL_VARIANTS_Y as f32,
-        );
-        let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
-        );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
+        let (integer_origin, subpixel_variant) = crate::quantized_glyph_origin(glyph_origin);
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -5797,30 +5963,123 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-
-            if state.subpixel_rendering {
-                self.next_frame.scene.insert_primitive(SubpixelSprite {
-                    order: 0,
-                    pad: 0,
-                    bounds,
-                    content_mask: state.content_mask,
-                    color: state.color,
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
-            } else {
-                self.next_frame.scene.insert_primitive(MonochromeSprite {
-                    order: 0,
-                    animation: SpriteAnimationId::NONE,
-                    bounds,
-                    content_mask: state.content_mask,
-                    color: state.color,
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
-            }
+            self.paint_glyph_tile(
+                bounds,
+                tile,
+                state.color,
+                state.subpixel_rendering,
+                state.content_mask,
+            );
         }
         Ok(())
+    }
+
+    #[expect(missing_docs)]
+    pub fn paint_glyph_outline(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        width: Pixels,
+        fill_color: Hsla,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let opacity = (255. * fill_color.a.clamp(0., 1.) * self.element_opacity().clamp(0., 1.))
+            .round() as u8;
+        if opacity == 0 || width <= px(0.) {
+            return Ok(());
+        }
+
+        let scale_factor = self.scale_factor();
+        let (integer_origin, subpixel_variant) =
+            crate::quantized_glyph_origin(origin.scale(scale_factor));
+        let color = crate::black();
+        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+        let text_system = self.text_system();
+        let glyph = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            scale_factor,
+            is_emoji: false,
+            subpixel_rendering,
+            dilation: text_system.glyph_dilation_for_color(color),
+        };
+        let fill_dilation = if opacity == u8::MAX {
+            glyph.dilation
+        } else {
+            text_system.glyph_dilation_for_color(fill_color)
+        };
+        let params = crate::OutlinedGlyphParams::new(
+            glyph,
+            origin,
+            integer_origin,
+            width,
+            opacity,
+            fill_dilation,
+        )?;
+        let cached_origin = text_system.outlined_glyph_origin(&params);
+        if cached_origin == Some(None) {
+            return Ok(());
+        }
+        let Some(tile) = self
+            .sprite_atlas
+            .get_or_insert_with(crate::AtlasKey::OutlinedGlyph(params.clone()), &mut || {
+                text_system.outlined_glyph_tile(&params)
+            })?
+        else {
+            return Ok(());
+        };
+        let raster_origin = cached_origin
+            .or_else(|| text_system.outlined_glyph_origin(&params))
+            .flatten()
+            .expect("outlined glyph tile has a raster origin");
+        let bounds = Bounds::new(
+            integer_origin + raster_origin.map(Into::into),
+            tile.bounds.size.map(Into::into),
+        );
+        self.paint_glyph_tile(
+            bounds,
+            tile,
+            color,
+            subpixel_rendering,
+            self.snapped_content_mask(),
+        );
+        Ok(())
+    }
+
+    fn paint_glyph_tile(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        tile: AtlasTile,
+        color: Hsla,
+        subpixel_rendering: bool,
+        content_mask: ContentMask<ScaledPixels>,
+    ) {
+        if subpixel_rendering {
+            self.next_frame.scene.insert_primitive(SubpixelSprite {
+                order: 0,
+                pad: 0,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation: self.glyph_translation,
+            });
+        } else {
+            self.next_frame.scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation: self.glyph_translation,
+            });
+        }
     }
 
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.
@@ -5870,8 +6129,11 @@ impl Window {
             self.glyph_cache
                 .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
         if let Some(tile) = tile {
+            let [x, y] = self.glyph_translation.translation;
             let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
+                origin: integer_origin
+                    + raster_bounds.origin.map(Into::into)
+                    + point(ScaledPixels(x), ScaledPixels(y)),
                 size: tile.bounds.size.map(Into::into),
             };
 
@@ -5976,6 +6238,11 @@ impl Window {
         Ok(())
     }
 
+    #[allow(missing_docs)]
+    pub fn video_target(&self) -> Option<video_frame::Target> {
+        self.sprite_atlas.video_target()
+    }
+
     /// Paint an image into the scene for the next frame at the current z-index.
     /// This method will panic if the frame_index is not valid
     ///
@@ -6003,6 +6270,27 @@ impl Window {
             return Ok(());
         }
 
+        #[cfg(target_os = "macos")]
+        if let Some(video_frame::SharedFrame::CoreVideo(frame)) = data.video_frame() {
+            if !matches!(self.video_target(), Some(video_frame::Target::CoreVideo)) {
+                frame.reject_import(|| "CoreVideo video output is unavailable".into());
+                return Ok(());
+            }
+            let mut content_mask = self.snapped_content_mask();
+            content_mask.bounds = content_mask
+                .bounds
+                .intersect(&self.snap_bounds(visible_bounds));
+            let bounds = self.snap_bounds(image_bounds);
+            self.next_frame.scene.insert_primitive(crate::PaintSurface {
+                order: 0,
+                bounds,
+                content_mask,
+                image_buffer: frame.image_buffer().clone(),
+                video_frame: Some(frame.clone()),
+            });
+            return Ok(());
+        }
+
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -6012,9 +6300,9 @@ impl Window {
             .saturating_mul(frame_size.height.0.max(0) as usize)
             .saturating_mul(4);
 
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
+        let key = AtlasKey::from(params);
+        let raster_tile = |key| {
+            self.sprite_atlas.get_or_insert_with(key, &mut || {
                 Ok(Some((
                     frame_size,
                     Cow::Borrowed(
@@ -6022,8 +6310,23 @@ impl Window {
                             .expect("It's the caller's job to pass a valid frame index"),
                     ),
                 )))
-            })?
-            .expect("Callback above only returns Some");
+            })
+        };
+        let tile = if let Some(frame) = data.video_frame() {
+            match self
+                .sprite_atlas
+                .get_or_insert_video_frame(key, frame.clone())
+            {
+                Ok(tile) => tile,
+                Err(error) => {
+                    frame.reject_import(|| format!("{error:#}"));
+                    None
+                }
+            }
+        } else {
+            raster_tile(key)?
+        };
+        let Some(tile) = tile else { return Ok(()) };
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
             self.sprite_atlas
@@ -6118,7 +6421,66 @@ impl Window {
             bounds,
             content_mask,
             image_buffer,
+            #[cfg(target_os = "macos")]
+            video_frame: None,
         });
+    }
+
+    pub(crate) fn replace_video_image(
+        &mut self,
+        previous: &RenderImage,
+        next: &RenderImage,
+    ) -> Result<bool> {
+        let Some(next_frame) = next.video_frame() else {
+            return Ok(false);
+        };
+        if !self.invalidator.not_drawing() {
+            return Err(anyhow!("cannot replace video while drawing"));
+        }
+
+        let scene = &mut self.rendered_frame.scene;
+        #[cfg(target_os = "macos")]
+        let changed = {
+            let Some(video_frame::SharedFrame::CoreVideo(previous)) = previous.video_frame() else {
+                return Ok(false);
+            };
+            let video_frame::SharedFrame::CoreVideo(next) = next_frame;
+            scene.replace_video_surface(previous, next)
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let changed = {
+            let key = |image: &RenderImage| {
+                RenderImageParams {
+                    image_id: image.id,
+                    frame_index: 0,
+                }
+                .into()
+            };
+            let Some(previous) = self
+                .sprite_atlas
+                .get_or_insert_with(key(previous), &mut || Ok(None))?
+            else {
+                return Ok(false);
+            };
+            if !scene.has_atlas_tile(previous) {
+                return Ok(false);
+            }
+            let next = self
+                .sprite_atlas
+                .get_or_insert_video_frame(key(next), next_frame.clone())?
+                .context("video frame is not available for presentation")?;
+            scene.replace_video_tile(previous, next);
+            true
+        };
+
+        if changed {
+            if self.pending_presentation.get().is_none() {
+                self.pending_presentation.set(Some(Presentation::Video));
+            }
+            self.platform_window.schedule_frame();
+        }
+        Ok(changed)
     }
 
     /// Removes an image from the sprite atlas.
@@ -6617,13 +6979,16 @@ impl Window {
     }
 
     fn reset_cursor_style(&self, cx: &mut App) {
-        // Set the cursor only if we're the active window.
-        if self.is_window_hovered() {
-            // A drag can start before the next paint records its cursor in the frame.
-            let style = cx
-                .active_drag_cursor_style()
-                .or_else(|| self.rendered_frame.cursor_style(self))
-                .unwrap_or(CursorStyle::Arrow);
+        let hovered = self.is_window_hovered();
+        if !hovered && !cfg!(target_os = "macos") {
+            return;
+        }
+
+        let style = cx
+            .active_drag_cursor_style()
+            .or_else(|| self.rendered_frame.cursor_style(self))
+            .unwrap_or(CursorStyle::Arrow);
+        if !self.platform_window.set_cursor_style(style) && hovered {
             cx.platform.set_cursor_style(style);
         }
     }
@@ -6668,6 +7033,12 @@ impl Window {
                     .join(" ")
             })
             .unwrap_or_else(|| action.name().to_string())
+    }
+
+    pub(crate) fn content_scroll_delta(&self, event: &ScrollEvent) -> ScrollDelta {
+        event.vertical_wheel_lines().map_or(event.delta, |lines| {
+            ScrollDelta::Lines(point(0., lines * self.wheel_acceleration.multiplier()))
+        })
     }
 
     /// Dispatch a mouse, keyboard, or touch event on the window.
@@ -6727,6 +7098,7 @@ impl Window {
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
+                self.wheel_acceleration = WheelAcceleration::default();
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
@@ -6740,6 +7112,7 @@ impl Window {
                 PlatformInput::MousePressure(mouse_pressure)
             }
             PlatformInput::MouseExited(mouse_exited) => {
+                self.wheel_acceleration = WheelAcceleration::default();
                 self.modifiers = mouse_exited.modifiers;
                 PlatformInput::MouseExited(mouse_exited)
             }
@@ -6749,6 +7122,10 @@ impl Window {
                 PlatformInput::ModifiersChanged(modifiers_changed)
             }
             PlatformInput::Scroll(scroll_wheel) => {
+                self.wheel_acceleration.observe(
+                    cx.background_executor().now(),
+                    scroll_wheel.vertical_wheel_lines(),
+                );
                 self.mouse_position = scroll_wheel.position;
                 self.modifiers = scroll_wheel.modifiers;
                 PlatformInput::Scroll(scroll_wheel)
@@ -6810,7 +7187,10 @@ impl Window {
                     PlatformInput::FileDrop(FileDropEvent::Ended)
                 }
             },
-            PlatformInput::Touch(touch) => PlatformInput::Touch(touch),
+            PlatformInput::Touch(touch) => {
+                self.wheel_acceleration = WheelAcceleration::default();
+                PlatformInput::Touch(touch)
+            }
             PlatformInput::LongPress(long_press) => {
                 self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
                     long_press.start_position

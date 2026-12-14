@@ -67,6 +67,16 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use windows::Win32::Graphics::{
+    Dxgi::{
+        Common::{
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        },
+        DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, IDXGIOutput6, IDXGISwapChain3,
+    },
+    Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -100,6 +110,8 @@ impl RenderTargetKind {
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
     target: RenderTargetKind,
+    next_display_check: std::time::Instant,
+    hdr_failed: bool,
     atlas: Arc<DirectXAtlas>,
     devices: Option<DirectXRendererDevices>,
     resources: Option<DirectXResources>,
@@ -135,6 +147,7 @@ struct DirectXResources {
     // Direct3D rendering objects
     /// `None` for offscreen renderers, which draw into a plain texture.
     swap_chain: Option<IDXGISwapChain1>,
+    hdr: bool,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
@@ -272,6 +285,8 @@ impl D3D11Renderer {
 
         Ok(Self {
             target,
+            next_display_check: std::time::Instant::now(),
+            hdr_failed: false,
             atlas,
             devices: Some(devices),
             resources: Some(resources),
@@ -344,7 +359,8 @@ impl D3D11Renderer {
                 subpixel_enhanced_contrast,
                 is_bgr: is_bgr as u32,
                 depth_scale,
-                _pad: [0; 2],
+                hdr: resources.hdr as u32,
+                _pad: 0,
             }],
         )?;
         unsafe {
@@ -458,6 +474,7 @@ impl D3D11Renderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.hdr_failed = false;
         self.skip_draws = true;
         Ok(())
     }
@@ -473,6 +490,16 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        let now = std::time::Instant::now();
+        if !self.hdr_failed && now >= self.next_display_check {
+            self.next_display_check = now + std::time::Duration::from_secs(1);
+            self.atlas
+                .hdr
+                .store(self.display_supports_hdr(), Ordering::Relaxed);
+        }
+        let hdr = self.atlas.hdr.load(Ordering::Relaxed)
+            && self.atlas.needs_hdr(&scene.polychrome_sprites);
+        self.resize_output(self.width, self.height, hdr)?;
         self.render(scene, clear_color(background_appearance))?;
         self.present()
     }
@@ -584,6 +611,7 @@ impl D3D11Renderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
+        self.resize_output(self.width, self.height, false)?;
         self.render(scene, clear_color(background_appearance))?;
         self.read_render_target()
     }
@@ -691,7 +719,46 @@ impl D3D11Renderer {
     pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
-        if self.width == width && self.height == height {
+        self.hdr_failed = false;
+        self.next_display_check = std::time::Instant::now();
+        self.resize_output(
+            width,
+            height,
+            self.resources.as_ref().is_some_and(|r| r.hdr),
+        )
+    }
+
+    fn display_supports_hdr(&self) -> bool {
+        let Some(devices) = &self.devices else {
+            return false;
+        };
+        let hwnd = match self.target {
+            RenderTargetKind::Window { hwnd, .. } => hwnd,
+            #[cfg(any(test, feature = "headless-renderer"))]
+            RenderTargetKind::Offscreen => return false,
+        };
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        for index in 0.. {
+            let Ok(output) = (unsafe { devices.adapter.EnumOutputs(index) }) else {
+                break;
+            };
+            let Ok(output) = output.cast::<IDXGIOutput6>() else {
+                continue;
+            };
+            if let Ok(desc) = unsafe { output.GetDesc1() }
+                && desc.Monitor == monitor
+            {
+                return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            }
+        }
+        false
+    }
+
+    fn resize_output(&mut self, width: u32, height: u32, hdr: bool) -> Result<()> {
+        if self.width == width
+            && self.height == height
+            && self.resources.as_ref().is_some_and(|r| r.hdr == hdr)
+        {
             return Ok(());
         }
         self.width = width;
@@ -709,16 +776,40 @@ impl D3D11Renderer {
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
         // But here we just return the error, because we are handling device lost scenarios elsewhere.
         if let Some(swap_chain) = &resources.swap_chain {
-            unsafe {
-                swap_chain
-                    .ResizeBuffers(
-                        BUFFER_COUNT as u32,
-                        width,
-                        height,
-                        RENDER_TARGET_FORMAT,
-                        DXGI_SWAP_CHAIN_FLAG(0),
-                    )
-                    .context("Failed to resize swap chain")?;
+            let resize = |format| unsafe {
+                swap_chain.ResizeBuffers(
+                    BUFFER_COUNT as u32,
+                    width,
+                    height,
+                    format,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+            };
+            let set_hdr = || -> Result<()> {
+                let swap = swap_chain.cast::<IDXGISwapChain3>()?;
+                resize(DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+                unsafe {
+                    let space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+                    let flags = swap.CheckColorSpaceSupport(space)?;
+                    anyhow::ensure!(
+                        flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0
+                    );
+                    swap.SetColorSpace1(space)?;
+                }
+                Ok(())
+            };
+            resources.hdr = hdr && set_hdr().is_ok();
+            if !resources.hdr {
+                if hdr {
+                    self.hdr_failed = true;
+                    self.atlas.hdr.store(false, Ordering::Relaxed);
+                }
+                resize(RENDER_TARGET_FORMAT).context("Failed to resize SDR swap chain")?;
+                if let Ok(swap) = swap_chain.cast::<IDXGISwapChain3>() {
+                    unsafe {
+                        swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)?;
+                    }
+                }
             }
         }
 
@@ -907,6 +998,7 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             slice::from_ref(&self.globals.sampler),
             start as u32,
+            0,
             len as u32,
         )
     }
@@ -933,6 +1025,7 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             slice::from_ref(&self.globals.sampler),
             start as u32,
+            0,
             len as u32,
         )
     }
@@ -959,6 +1052,7 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             slice::from_ref(&self.globals.sampler),
             start as u32,
+            self.atlas.video_flags(texture_id),
             len as u32,
         )
     }
@@ -1053,6 +1147,7 @@ impl DirectXResources {
 
         Ok(Self {
             swap_chain,
+            hdr: false,
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture,
@@ -1217,14 +1312,16 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    _pad: [u32; 2],
+    hdr: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C, align(16))]
 struct BatchParams {
     start_index: u32,
-    _padding: [u32; 3],
+    video_flags: u32,
+    _padding: [u32; 2],
 }
 
 struct StructuredBuffer<T> {
@@ -1356,10 +1453,19 @@ impl<T> PipelineState<T> {
         batch_params_buffer: &ID3D11Buffer,
         sampler: &[Option<ID3D11SamplerState>],
         first_instance: u32,
+        video_flags: u32,
         instance_count: u32,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
-        update_batch_start(device_context, batch_params_buffer, first_instance)?;
+        update_buffer(
+            device_context,
+            batch_params_buffer,
+            &[BatchParams {
+                start_index: first_instance,
+                video_flags,
+                ..Default::default()
+            }],
+        )?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&self.instances.view),
@@ -1866,7 +1972,7 @@ fn update_batch_start(
         buffer,
         &[BatchParams {
             start_index: first_instance,
-            _padding: [0; 3],
+            ..Default::default()
         }],
     )
 }

@@ -111,6 +111,12 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
+            WM_NCMOUSEMOVE | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN
+            | WM_NCMBUTTONDOWN | WM_NCLBUTTONUP | WM_NCRBUTTONUP | WM_NCMBUTTONUP
+                if !self.hide_title_bar.get() =>
+            {
+                None
+            }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -617,7 +623,7 @@ impl WindowsWindowInner {
             }),
             modifiers,
             touch_phase: TouchPhase::Moved,
-            source: ScrollSource::Pointer,
+            source: ScrollSource::Wheel,
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -656,7 +662,7 @@ impl WindowsWindowInner {
             }),
             modifiers: current_modifiers(),
             touch_phase: TouchPhase::Moved,
-            source: ScrollSource::Pointer,
+            source: ScrollSource::Wheel,
         });
         let handled = !func(event).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -800,7 +806,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if !self.hide_title_bar || self.state.is_fullscreen() {
+        if !self.hide_title_bar.get() || self.state.is_fullscreen() {
             return None;
         }
 
@@ -881,7 +887,7 @@ impl WindowsWindowInner {
         // Minimize/Maximize/Close buttons alongside the app's own caption
         // buttons. Return `E_NOINTERFACE` so UIA omits the hidden native
         // titlebar while leaving client-area AccessKit nodes untouched.
-        if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
+        if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar.get(), lparam) {
             return Some(result);
         }
         let result = {
@@ -901,7 +907,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_create_msg(&self, handle: HWND) -> Option<isize> {
-        if self.hide_title_bar {
+        if self.hide_title_bar.get() {
             notify_frame_changed(handle);
             Some(0)
         } else {
@@ -923,7 +929,7 @@ impl WindowsWindowInner {
         self.state.scale_factor.set(new_scale_factor);
         self.state
             .border_offset
-            .update(handle, new_dpi as u32, self.hide_title_bar)
+            .update(handle, new_dpi as u32, self.hide_title_bar.get())
             .log_err();
 
         self.state
@@ -1015,7 +1021,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        if self.state.is_fullscreen() {
+        if !self.hide_title_bar.get() || self.state.is_fullscreen() {
             return None;
         }
 
@@ -1041,7 +1047,7 @@ impl WindowsWindowInner {
             None
         };
 
-        if !self.hide_title_bar {
+        if !self.hide_title_bar.get() {
             // If the OS draws the title bar, we don't need to handle hit test messages.
             return drag_area;
         }
@@ -1318,7 +1324,7 @@ impl WindowsWindowInner {
                 .update(
                     handle,
                     unsafe { GetDpiForWindow(handle) },
-                    self.hide_title_bar,
+                    self.hide_title_bar.get(),
                 )
                 .log_err();
             // system settings may emit a window message which wants to take the refcell self.state, so drop it
@@ -1943,7 +1949,7 @@ fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Opt
     }
 }
 
-fn notify_frame_changed(handle: HWND) {
+pub(crate) fn notify_frame_changed(handle: HWND) {
     unsafe {
         SetWindowPos(
             handle,

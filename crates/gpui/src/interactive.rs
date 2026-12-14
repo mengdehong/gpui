@@ -549,9 +549,22 @@ pub enum ScrollSource {
     /// apart from wheel notches.
     #[default]
     Pointer,
+    #[allow(missing_docs)]
+    Wheel,
+    #[allow(missing_docs)]
+    Trackpad,
+    #[allow(missing_docs)]
+    TrackpadMomentum,
     /// A pan of a finger on a touchscreen, recognized by GPUI, including the
     /// momentum GPUI synthesizes after the finger lifts.
     Touch,
+}
+
+impl ScrollSource {
+    #[allow(missing_docs)]
+    pub fn is_trackpad(self) -> bool {
+        matches!(self, Self::Trackpad | Self::TrackpadMomentum)
+    }
 }
 
 impl Sealed for ScrollEvent {}
@@ -561,6 +574,23 @@ impl InputEvent for ScrollEvent {
     }
 }
 impl MouseEvent for ScrollEvent {}
+
+impl ScrollEvent {
+    pub(crate) fn vertical_wheel_lines(&self) -> Option<f32> {
+        if self.source != ScrollSource::Wheel
+            || self.touch_phase != TouchPhase::Moved
+            || self.modifiers.modified()
+        {
+            return None;
+        }
+        match self.delta {
+            ScrollDelta::Lines(delta) if delta.x == 0. && delta.y.is_finite() && delta.y != 0. => {
+                Some(delta.y)
+            }
+            _ => None,
+        }
+    }
+}
 
 impl Deref for ScrollEvent {
     type Target = Modifiers;

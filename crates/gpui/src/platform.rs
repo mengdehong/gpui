@@ -361,6 +361,9 @@ pub trait Platform: 'static {
     fn text_system(&self) -> Arc<dyn PlatformTextSystem>;
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>);
+    fn opening_initial_window(&self) -> bool {
+        false
+    }
     fn quit(&self);
     /// Switches a capable platform between headless and windowed modes. See
     /// [`App::request_windowing`].
@@ -783,6 +786,7 @@ pub enum WindowDecorations {
     Server,
     /// Client side decorations
     Client,
+    Automatic,
 }
 
 /// A type to describe how this window is currently configured
@@ -1249,7 +1253,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// The current [`WindowVisibility`]. Read once when the window is created;
     /// afterwards changes arrive through [`Self::on_visibility_change`].
     fn visibility(&self) -> WindowVisibility;
+    fn prevent_idle_while_visible(&self) -> Option<ActivityGuard> {
+        None
+    }
     fn is_hovered(&self) -> bool;
+    fn set_cursor_style(&self, _style: CursorStyle) -> bool {
+        false
+    }
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
@@ -1257,6 +1267,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
+    fn is_fullscreen_transitioning(&self) -> bool {
+        false
+    }
+    fn on_fullscreen_transition_completed(&self, _callback: Rc<dyn Fn()>) {}
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {
         serde_json::Value::Null
@@ -1324,6 +1338,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    fn draw_video_frame(&self, scene: &Scene) {
+        self.draw(scene);
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
@@ -1612,6 +1629,10 @@ pub trait PlatformTextSystem: Send + Sync {
     fn glyph_dilation_for_color(&self, _color: Hsla) -> u8 {
         0
     }
+
+    fn glyph_outline_coverage(&self, _subpixel: bool) -> Option<&'static [f32; 256]> {
+        None
+    }
 }
 
 #[expect(missing_docs)]
@@ -1784,6 +1805,7 @@ pub fn get_gamma_correction_ratios(gamma: f32) -> [f32; 4] {
 #[expect(missing_docs)]
 pub enum AtlasKey {
     Glyph(RenderGlyphParams),
+    OutlinedGlyph(crate::OutlinedGlyphParams),
     Svg(RenderSvgParams),
     Image(RenderImageParams),
 }
@@ -1796,6 +1818,13 @@ impl AtlasKey {
                 if params.is_emoji {
                     AtlasTextureKind::Polychrome
                 } else if params.subpixel_rendering {
+                    AtlasTextureKind::Subpixel
+                } else {
+                    AtlasTextureKind::Monochrome
+                }
+            }
+            AtlasKey::OutlinedGlyph(params) => {
+                if params.glyph.subpixel_rendering {
                     AtlasTextureKind::Subpixel
                 } else {
                     AtlasTextureKind::Monochrome
@@ -1835,6 +1864,17 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
+    fn video_target(&self) -> Option<video_frame::Target> {
+        None
+    }
+
+    fn get_or_insert_video_frame(
+        &self,
+        _key: AtlasKey,
+        _frame: video_frame::SharedFrame,
+    ) -> Result<Option<AtlasTile>> {
+        anyhow::bail!("当前渲染器无法显示共享视频画面")
+    }
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
@@ -1921,19 +1961,35 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        self.get_or_insert_with_backend(key, |backend, key| {
+            let Some((size, bytes)) = build()? else {
+                return Ok(None);
+            };
+            backend
+                .insert(
+                    key.texture_kind(),
+                    matches!(key, AtlasKey::Image(_)),
+                    size,
+                    &bytes,
+                )
+                .map(Some)
+        })
+    }
+
+    pub fn get_or_insert_with_backend(
+        &mut self,
+        key: AtlasKey,
+        build: impl FnOnce(&mut Backend, &AtlasKey) -> Result<Option<AtlasTile>>,
+    ) -> Result<Option<AtlasTile>> {
         match self.tiles_by_key.entry(key) {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes)) = build()? else {
-                    return Ok(None);
-                };
-                let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                let tile =
-                    self.backend
-                        .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
-                entry.insert(tile);
-                Ok(Some(tile))
+                let tile = build(&mut self.backend, entry.key())?;
+                if let Some(tile) = tile {
+                    entry.insert(tile);
+                }
+                Ok(tile)
             }
         }
     }
@@ -1941,7 +1997,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(tile) = self.tiles_by_key.remove(key) {
             self.backend.remove(tile);
-            if matches!(key, AtlasKey::Glyph(_)) {
+            if matches!(key, AtlasKey::Glyph(_) | AtlasKey::OutlinedGlyph(_)) {
                 self.glyphs_invalidated.mark();
             }
         }
@@ -1952,7 +2008,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         let mut removed_glyph = false;
         self.tiles_by_key.retain(|key, tile| {
             if predicate(key) {
-                removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                removed_glyph |= matches!(key, AtlasKey::Glyph(_) | AtlasKey::OutlinedGlyph(_));
                 backend.remove(*tile);
                 false
             } else {
@@ -2013,6 +2069,8 @@ impl AtlasBackend for HeadlessAtlasBackend {
         let bytes_per_pixel = match kind {
             AtlasTextureKind::Monochrome => 1,
             AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+            #[cfg(target_os = "linux")]
+            AtlasTextureKind::Video => 4,
         };
         let bytes = (size.width.0.max(0) as usize)
             .saturating_mul(size.height.0.max(0) as usize)
@@ -2144,6 +2202,8 @@ pub enum AtlasTextureKind {
     Monochrome = 0,
     Polychrome = 1,
     Subpixel = 2,
+    #[cfg(target_os = "linux")]
+    Video = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -3236,6 +3296,9 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    #[allow(missing_docs)]
+    ZoomIn,
 }
 
 /// A clipboard item that should be copied to the clipboard

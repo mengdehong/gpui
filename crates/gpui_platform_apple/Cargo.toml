@@ -27,6 +27,9 @@ font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfin
 [dependencies]
 gpui.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+video-frame.workspace = true
+
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 anyhow.workspace = true
 async-task.workspace = true
@@ -49,7 +52,7 @@ objc2.workspace = true
 objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFDictionary", "CFString", "CFNumber", "CFBase", "CFCGTypes"] }
 objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
 objc2-core-text = { workspace = true, optional = true, features = ["CTParagraphStyle"] }
-objc2-core-video = { workspace = true, features = ["CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
+objc2-core-video = { workspace = true, features = ["CVBase", "CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
@@ -61,9 +64,11 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLCommandBuffer",
     "MTLCommandEncoder",
     "MTLCommandQueue",
+    "MTLDataType",
     "MTLDepthStencil",
     "MTLDevice",
     "MTLDrawable",
+    "MTLFunctionConstantValues",
     "MTLLibrary",
     "MTLPixelFormat",
     "MTLRenderCommandEncoder",
@@ -88,6 +93,9 @@ serde_json.workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 objc2-core-video = { workspace = true, features = ["CVBase"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+half = "2.7"
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin", "aarch64-apple-ios"]

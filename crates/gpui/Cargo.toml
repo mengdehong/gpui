@@ -59,6 +59,7 @@ path = "src/gpui.rs"
 
 [dependencies]
 accesskit.workspace = true
+video-frame.workspace = true
 anyhow.workspace = true
 async-task.workspace = true
 backtrace.workspace = true

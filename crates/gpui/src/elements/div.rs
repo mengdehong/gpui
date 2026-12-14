@@ -3476,7 +3476,20 @@ impl Interactivity {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let mut delta = if overflow.y == Overflow::Scroll {
+                        window.content_scroll_delta(event)
+                    } else {
+                        event.delta
+                    }
+                    .pixel_delta(line_height);
+                    let trackpad = event.source.is_trackpad();
+                    if trackpad {
+                        if overflow.x == Overflow::Scroll {
+                            window.prevent_default();
+                        } else if delta.x.abs() > delta.y.abs() {
+                            return;
+                        }
+                    }
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()
@@ -3502,7 +3515,9 @@ impl Interactivity {
                     let mut delta_y = match overflow.y {
                         Overflow::Scroll if !delta.y.is_zero() => delta.y,
                         Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
+                            if !trackpad
+                                && !restrict_scroll_to_axis
+                                && overflow.x != Overflow::Scroll =>
                         {
                             delta.x
                         }

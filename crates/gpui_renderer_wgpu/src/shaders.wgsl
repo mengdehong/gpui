@@ -84,7 +84,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    output_encoding: u32,
 }
 
 struct GammaParams {
@@ -383,14 +383,54 @@ fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
     }
 }
 
-// Abstract away the final color transformation based on the
-// target alpha compositing mode.
-fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
-    let alpha = color.a * alpha_factor;
-    let multiplier = select(1.0, alpha, globals.premultiplied_alpha != 0u);
-    return vec4<f32>(color.rgb * multiplier, alpha);
+fn output_rgb(rgb: vec3<f32>, video_range: u32) -> vec3<f32> {
+    if globals.output_encoding == 0u && video_range != 1u {
+        return rgb;
+    }
+    var linear: vec3<f32>;
+    if video_range == 1u {
+        if globals.output_encoding == 2u { return rgb; }
+        let signal = pow(saturate(rgb), vec3<f32>(32.0 / 2523.0));
+        let bt2020 = pow(max(signal - 3424.0 / 4096.0, vec3<f32>(0.0)) /
+            (2413.0 / 128.0 - (2392.0 / 128.0) * signal), vec3<f32>(16384.0 / 2610.0)) * (10000.0 / 203.0);
+        linear = mat3x3<f32>(
+            vec3<f32>(1.660491, -0.12455, -0.018151),
+            vec3<f32>(-0.587641, 1.1329, -0.100579),
+            vec3<f32>(-0.072850, -0.008349, 1.11873)
+        ) * bt2020;
+        if globals.output_encoding == 0u {
+            let peak = max(0.0, max(linear.r, max(linear.g, linear.b)));
+            return linear_to_srgb(saturate(linear / (1.0 + peak)));
+        }
+    } else {
+        linear = srgb_to_linear(rgb);
+        if video_range == 2u {
+            let luma = dot(linear, vec3<f32>(0.2126, 0.7152, 0.0722));
+            linear *= 1.0 + smoothstep(0.45, 1.0, luma);
+        }
+    }
+    if globals.output_encoding == 1u { return linear * (203.0 / 80.0); }
+    let bt2020 = mat3x3<f32>(
+        vec3<f32>(0.627404, 0.069097, 0.016391),
+        vec3<f32>(0.329283, 0.91954, 0.088013),
+        vec3<f32>(0.043313, 0.011362, 0.895595)
+    ) * linear;
+    let p = pow(saturate(bt2020 * (203.0 / 10000.0)), vec3<f32>(2610.0 / 16384.0));
+    return pow((3424.0 / 4096.0 + (2413.0 / 128.0) * p) /
+        (1.0 + (2392.0 / 128.0) * p), vec3<f32>(2523.0 / 32.0));
 }
 
+// Abstract away the final color transformation based on the
+// target alpha compositing mode.
+fn blend_output(color: vec4<f32>, alpha_factor: f32, video_range: u32) -> vec4<f32> {
+    let alpha = color.a * alpha_factor;
+    let multiplier = select(1.0, alpha, globals.premultiplied_alpha != 0u);
+    return vec4<f32>(output_rgb(color.rgb, video_range) * multiplier, alpha);
+}
+
+fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
+    return blend_output(color, alpha_factor, 0u);
+}
 
 struct PreparedBackground {
     color0: vec4<f32>,
@@ -985,7 +1025,7 @@ fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
 @fragment
 fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
-    return input.color;
+    return vec4<f32>(output_rgb(input.color.rgb, 0u), input.color.a);
 }
 
 // --- shadows --- //
@@ -1425,6 +1465,7 @@ struct PolySpriteVarying {
     @location(1) @interpolate(flat) sprite_id: u32,
     @location(2) @interpolate(flat) opacity: f32,
     @location(3) @interpolate(flat) tile_texel_centers: vec4<f32>,
+    @location(4) @interpolate(flat) video_range: u32,
 }
 
 // The texture coordinates of the centers of a tile's first and last texels. Sampling between
@@ -1449,6 +1490,7 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
+    out.video_range = select(0u, sprite.tile.tile_id, sprite.tile.texture_id.kind == 3u);
     return out;
 }
 
@@ -1459,7 +1501,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var color = textureSample(t_sprite, s_sprite, tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(color, input.opacity);
+        return blend_output(color, input.opacity, input.video_range);
     }
 
     let sprite = load_poly_sprite(input.sprite_id);
@@ -1467,7 +1509,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-    return blend_color(color, input.opacity * saturate(0.5 - distance));
+    return blend_output(color, input.opacity * saturate(0.5 - distance), input.video_range);
 }
 
 // --- surfaces --- //

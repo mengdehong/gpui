@@ -370,6 +370,7 @@ pub struct StyledText {
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     delayed_font_family_overrides: Option<Vec<(Range<usize>, SharedString)>>,
     layout: TextLayout,
+    inline_widths: Vec<(usize, Pixels)>,
 }
 
 impl StyledText {
@@ -381,7 +382,14 @@ impl StyledText {
             delayed_highlights: None,
             delayed_font_family_overrides: None,
             layout: TextLayout::default(),
+            inline_widths: Vec::new(),
         }
+    }
+
+    #[allow(missing_docs)]
+    pub fn with_inline_widths(mut self, widths: Vec<(usize, Pixels)>) -> Self {
+        self.inline_widths = widths;
+        self
     }
 
     /// Get the layout for this element. This can be used to map indices to pixels and vice versa.
@@ -532,7 +540,7 @@ impl Element for StyledText {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let font_family_overrides = self.delayed_font_family_overrides.take();
         let mut runs = self.runs.take().or_else(|| {
@@ -547,7 +555,12 @@ impl Element for StyledText {
             Self::apply_font_family_overrides(runs, overrides);
         }
 
-        let layout_id = self.layout.layout(self.text.clone(), runs, window, cx);
+        let layout_id = self.layout.layout_with_inline_widths(
+            self.text.clone(),
+            runs,
+            std::mem::take(&mut self.inline_widths),
+            window,
+        );
         (layout_id, ())
     }
 
@@ -603,6 +616,7 @@ struct TextLayoutInner {
 pub(crate) struct TextMeasure {
     text: SharedString,
     runs: Vec<TextRun>,
+    inline_widths: Vec<(usize, Pixels)>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -621,6 +635,7 @@ impl TextMeasure {
             || self.scale_factor != previous.scale_factor
             || self.font_generation != previous.font_generation
             || self.runs != previous.runs
+            || self.inline_widths != previous.inline_widths
             || self.text_style != previous.text_style
         {
             return false;
@@ -663,6 +678,7 @@ impl TextMeasure {
         let Self {
             text,
             runs,
+            inline_widths,
             text_style,
             font_size,
             line_height,
@@ -754,12 +770,13 @@ impl TextMeasure {
         // Text that fails to shape is measured as empty.
         let (lines, len) = window
             .text_system()
-            .shape_text(
+            .shape_text_with_inline_widths(
                 text,
                 font_size,
                 &runs,
                 wrap_width,            // Wrap if we know the width.
                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
+                inline_widths,
             )
             .log_err()
             .map(|lines| (lines, len))
@@ -816,9 +833,19 @@ impl TextLayout {
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
+        self.layout_with_inline_widths(text, runs, Vec::new(), window)
+    }
+
+    fn layout_with_inline_widths(
+        &self,
+        text: SharedString,
+        runs: Option<Vec<TextRun>>,
+        inline_widths: Vec<(usize, Pixels)>,
+        window: &mut Window,
+    ) -> LayoutId {
         window.request_keyed_measure(
             &crate::Style::default(),
-            self.measurement(text, runs, window),
+            self.measurement(text, runs, inline_widths, window),
             TextMeasure::reuse_measurement,
             TextMeasure::measure,
         )
@@ -828,6 +855,7 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
+        inline_widths: Vec<(usize, Pixels)>,
         window: &Window,
     ) -> TextMeasure {
         let text_style = window.text_style();
@@ -846,6 +874,7 @@ impl TextLayout {
         TextMeasure {
             text,
             runs,
+            inline_widths,
             text_style,
             font_size,
             line_height,
@@ -1407,12 +1436,12 @@ mod tests {
             let fresh_size =
                 |space: Size<crate::AvailableSpace>, window: &mut Window, cx: &mut App| {
                     TextLayout::default()
-                        .measurement(text.clone(), None, window)
+                        .measurement(text.clone(), None, Vec::new(), window)
                         .measure(Size::default(), space, false, window, cx)
                 };
 
             let layout = TextLayout::default();
-            let mut measure = layout.measurement(text.clone(), None, window);
+            let mut measure = layout.measurement(text.clone(), None, Vec::new(), window);
             let narrow_size = measure.measure(Size::default(), narrow, true, window, cx);
             // An unconstrained probe measures the unwrapped text, rather than answering
             // with the size of whatever was measured before it.
@@ -1433,7 +1462,7 @@ mod tests {
             // A measure with the same inputs takes over the lines, and measures the same
             // as one measuring from scratch.
             let next_layout = TextLayout::default();
-            let mut next = next_layout.measurement(text.clone(), None, window);
+            let mut next = next_layout.measurement(text.clone(), None, Vec::new(), window);
             assert!(next.reuse_measurement(&mut measure));
             assert_eq!(painted_height(&next_layout), Some(wide_size.height));
             for space in [narrow, wide, unconstrained] {
@@ -1443,7 +1472,8 @@ mod tests {
                 );
             }
 
-            let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
+            let mut changed =
+                TextLayout::default().measurement("Other text".into(), None, Vec::new(), window);
             assert!(!changed.reuse_measurement(&mut next));
         });
     }

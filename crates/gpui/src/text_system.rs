@@ -3,12 +3,14 @@ mod font_features;
 mod line;
 mod line_layout;
 mod line_wrapper;
+mod outlined_glyph;
 
 pub use font_fallbacks::*;
 pub use font_features::*;
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
+pub use outlined_glyph::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -298,6 +300,7 @@ pub struct TextSystem {
     font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
+    outlined_glyph_origins: RwLock<FxHashMap<OutlinedGlyphParams, Option<Point<DevicePixels>>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
@@ -321,6 +324,7 @@ impl TextSystem {
             platform_text_system,
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
+            outlined_glyph_origins: RwLock::default(),
             font_ids_by_font: RwLock::default(),
             wrapper_pool: Mutex::default(),
             fallback_font_stack: smallvec![
@@ -895,6 +899,19 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        self.shape_text_with_inline_widths(text, font_size, runs, wrap_width, line_clamp, &[])
+    }
+
+    #[allow(missing_docs)]
+    pub fn shape_text_with_inline_widths(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        inline_widths: &[(usize, Pixels)],
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
 
@@ -955,13 +972,28 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self.line_layout_cache.layout_wrapped_line(
-                &line_text,
-                font_size,
-                &font_runs,
-                wrap_width,
-                max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
-            );
+            let remaining_lines = max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines));
+            let first = inline_widths.partition_point(|(index, _)| *index < line_start);
+            let end = inline_widths.partition_point(|(index, _)| *index < line_end);
+            let layout = if first == end {
+                self.line_layout_cache.layout_wrapped_line(
+                    &line_text,
+                    font_size,
+                    &font_runs,
+                    wrap_width,
+                    remaining_lines,
+                )
+            } else {
+                self.line_layout_cache.layout_line_with_inline_widths(
+                    &line_text,
+                    font_size,
+                    &font_runs,
+                    wrap_width,
+                    remaining_lines,
+                    &inline_widths[first..end],
+                    line_start,
+                )
+            };
             wrapped_lines += layout.wrap_boundaries.len();
 
             lines.push(WrappedLine {
@@ -997,13 +1029,14 @@ impl WindowTextSystem {
                 line_start,
                 line_start + second_line.len(),
             );
+            line_start += second_line.len() + '\n'.len_utf8();
             for line_text in split_lines {
-                line_start += line_text.len() + '\n'.len_utf8();
                 process_line(
                     SharedString::new(line_text),
                     line_start,
                     line_start + line_text.len(),
                 );
+                line_start += line_text.len() + '\n'.len_utf8();
             }
         } else {
             let end = text.len();

@@ -116,6 +116,15 @@ struct MetalAtlasTextures {
 }
 
 impl PlatformAtlas for MetalAtlas {
+    #[cfg(target_os = "macos")]
+    fn video_target(&self) -> Option<video_frame::Target> {
+        self.state
+            .lock()
+            .backend
+            .supports_shared_storage
+            .then_some(video_frame::Target::CoreVideo)
+    }
+
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,

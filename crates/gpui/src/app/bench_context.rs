@@ -1043,7 +1043,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                         .get(window.window_id())
                         .and_then(Option::as_deref)
                         .expect("renderer session window must remain open");
-                    !window.invalidator.is_dirty() && !window.needs_present.get()
+                    !window.invalidator.is_dirty() && !window.needs_present()
                 };
                 let dispatch_frames = |cx: &Self| {
                     check_deadline();

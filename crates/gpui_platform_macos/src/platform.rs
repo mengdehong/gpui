@@ -1,29 +1,27 @@
 use crate::{
-    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
-    MacWindow, NSStringExt, events::key_to_menu_equivalent, main_thread_marker, ns_string,
-    pasteboard::Pasteboard, renderer, set_active_window_cursor_style,
-    system_notifications::NotificationCommand,
+    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardMapper, MacWindow, NSStringExt,
+    events::key_to_menu_equivalent, main_thread_marker, ns_string, pasteboard::Pasteboard,
+    renderer, set_active_window_cursor_style, system_notifications::NotificationCommand,
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
 use core_foundation::{runloop::CFRunLoopRun, string::CFStringRef};
 use ctor::ctor;
 use dispatch2::DispatchQueue;
-use futures::channel::oneshot;
+use futures::{FutureExt, channel::oneshot};
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem,
-    OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
-    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
-    popup::PopupNotSupportedError,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyBindingContextPredicate, Keymap,
+    Menu, MenuItem, OsAction, OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode,
+    Result, SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
     process_info::{self, ProcessInfoObserver},
 };
 use gpui_util::{ResultExt, new_std_command};
-use itertools::Itertools;
 use objc2::{
     Encode, MainThreadMarker, MainThreadOnly, class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -44,6 +42,7 @@ use objc2_foundation::{
 use parking_lot::Mutex;
 use semver::Version;
 use std::{
+    borrow::Cow,
     cell::Cell,
     ffi::{CStr, OsStr, c_void},
     os::{raw::c_char, unix::ffi::OsStrExt},
@@ -52,7 +51,7 @@ use std::{
     rc::Rc,
     str,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -61,10 +60,23 @@ use strum::IntoEnumIterator as _;
 const MAC_PLATFORM_IVAR: &CStr = c"platform";
 static mut APP_CLASS: *const AnyClass = ptr::null();
 static mut APP_DELEGATE_CLASS: *const AnyClass = ptr::null();
+static mut MENU_CLASS: *const AnyClass = ptr::null();
+
+thread_local! {
+    static MENU_KEY_LOOKUP: Cell<bool> = const { Cell::new(false) };
+}
 
 #[ctor(unsafe)]
 unsafe fn build_classes() {
     unsafe {
+        let mut menu =
+            ClassBuilder::new(c"GPUIMenu", class!(NSMenu)).expect("failed to register GPUIMenu");
+        menu.add_method(
+            sel!(performKeyEquivalent:),
+            perform_menu_key_equivalent as extern "C-unwind" fn(_, Sel, *mut AnyObject) -> Bool,
+        );
+        MENU_CLASS = menu.register();
+
         APP_CLASS = {
             let mut decl = ClassBuilder::new(c"GPUIApplication", class!(NSApplication))
                 .expect("failed to register GPUIApplication");
@@ -131,6 +143,10 @@ unsafe fn build_classes() {
                 menu_will_open as extern "C-unwind" fn(_, Sel, *mut AnyObject),
             );
             decl.add_method(
+                sel!(menuNeedsUpdate:),
+                menu_needs_update as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
                 sel!(applicationDockMenu:),
                 handle_dock_menu as extern "C-unwind" fn(_, Sel, *mut AnyObject) -> *mut AnyObject,
             );
@@ -170,6 +186,7 @@ pub(crate) struct MacPlatformState {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
+    initial_window: Option<InitialWindow>,
     headless: bool,
     activation_policy: ActivationPolicy,
     application_created: bool,
@@ -187,7 +204,9 @@ pub(crate) struct MacPlatformState {
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
-    menu_actions: Vec<Box<dyn Action>>,
+    app_menu_actions: MenuActions,
+    dock_menu_actions: MenuActions,
+    windows_menu: Option<WindowsMenu>,
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     finish_launching: Option<Box<dyn FnOnce()>>,
     dock_menu: Option<Retained<NSMenu>>,
@@ -196,6 +215,171 @@ pub(crate) struct MacPlatformState {
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
     cursor_visible: Arc<AtomicBool>,
     system_notifications: crate::system_notifications::SystemNotificationState,
+}
+
+#[derive(Default)]
+struct MenuActions {
+    first_tag: NSInteger,
+    actions: Vec<MenuAction>,
+}
+
+struct MenuAction {
+    action: Box<dyn Action>,
+    gpui_handles_key: bool,
+}
+
+#[derive(Clone)]
+struct WindowsMenu {
+    native: Retained<NSMenu>,
+    first_group: Vec<Retained<NSMenuItem>>,
+}
+
+impl WindowsMenu {
+    fn new(native: Retained<NSMenu>) -> Self {
+        let mut first_group = native.itemArray().to_vec();
+        if let Some(separator) = first_group.iter().position(|item| item.isSeparatorItem()) {
+            first_group.truncate(separator + 1);
+        }
+        Self {
+            native,
+            first_group,
+        }
+    }
+
+    fn order_first_group(&self) {
+        for (index, item) in self.first_group.iter().enumerate() {
+            let index = index as NSInteger;
+            let current = self.native.indexOfItem(item);
+            if current >= 0 && current != index {
+                self.native.removeItem(item);
+                self.native.insertItem_atIndex(item, index);
+            }
+        }
+    }
+}
+
+impl MenuActions {
+    fn next_tag(&self) -> NSInteger {
+        self.first_tag
+            .checked_add(self.actions.len() as NSInteger)
+            .expect("menu action tags exhausted")
+    }
+
+    fn add(&mut self, action: &dyn Action, gpui_handles_key: bool) -> NSInteger {
+        let tag = self.next_tag();
+        self.actions.push(MenuAction {
+            action: action.boxed_clone(),
+            gpui_handles_key,
+        });
+        tag
+    }
+
+    fn get(&self, tag: NSInteger) -> Option<&MenuAction> {
+        let index = usize::try_from(tag.checked_sub(self.first_tag)?).ok()?;
+        self.actions.get(index)
+    }
+}
+
+impl MacPlatformState {
+    fn next_menu_action_tag(&self) -> NSInteger {
+        self.app_menu_actions
+            .next_tag()
+            .max(self.dock_menu_actions.next_tag())
+            .max(1)
+    }
+
+    fn menu_action(&self, tag: NSInteger) -> Option<&MenuAction> {
+        self.app_menu_actions
+            .get(tag)
+            .or_else(|| self.dock_menu_actions.get(tag))
+    }
+}
+
+struct MenuBuild<'a> {
+    delegate: *mut AnyObject,
+    keymap: &'a Keymap,
+    actions: MenuActions,
+    services_menu: Option<Retained<NSMenu>>,
+    windows_menu: Option<WindowsMenu>,
+}
+
+impl<'a> MenuBuild<'a> {
+    fn new(delegate: *mut AnyObject, keymap: &'a Keymap, first_tag: NSInteger) -> Self {
+        Self {
+            delegate,
+            keymap,
+            actions: MenuActions {
+                first_tag,
+                actions: Vec::new(),
+            },
+            services_menu: None,
+            windows_menu: None,
+        }
+    }
+}
+
+struct MenuKeyEquivalent<'a> {
+    key: Cow<'a, str>,
+    mask: NSEventModifierFlags,
+    gpui_handles_key: bool,
+}
+
+fn menu_key_equivalent<'a>(
+    keymap: &'a Keymap,
+    action: &'a dyn Action,
+    editor_action: bool,
+) -> Option<MenuKeyEquivalent<'a>> {
+    keymap.bindings_for_action(action).find_map(|binding| {
+        let [keystroke] = binding.keystrokes() else {
+            return None;
+        };
+        let modifiers = keystroke.modifiers();
+        if modifiers.function {
+            return None;
+        }
+
+        let key = key_to_menu_equivalent(keystroke.key());
+        if key.encode_utf16().count() != 1 {
+            return None;
+        }
+
+        let mut mask = NSEventModifierFlags::empty();
+        for (modifier, flag) in [
+            (modifiers.platform, NSEventModifierFlags::Command),
+            (modifiers.control, NSEventModifierFlags::Control),
+            (modifiers.alt, NSEventModifierFlags::Option),
+            (modifiers.shift, NSEventModifierFlags::Shift),
+        ] {
+            if modifier {
+                mask |= flag;
+            }
+        }
+        let gpui_handles_key = binding.is_menu_only()
+            || binding.predicate().as_deref().is_some_and(|context| {
+                !(editor_action
+                    && matches!(context, KeyBindingContextPredicate::Identifier(name)
+                        if matches!(name.as_ref(), "Input" | "Editor")))
+            });
+        Some(MenuKeyEquivalent {
+            key,
+            mask,
+            gpui_handles_key,
+        })
+    })
+}
+
+extern "C-unwind" fn perform_menu_key_equivalent(
+    this: &AnyObject,
+    _: Sel,
+    event: *mut AnyObject,
+) -> Bool {
+    MENU_KEY_LOOKUP.with(|lookup| {
+        let prev = lookup.replace(true);
+        let performed =
+            unsafe { msg_send![super(this, class!(NSMenu)), performKeyEquivalent: event] };
+        lookup.set(prev);
+        performed
+    })
 }
 
 /// The activation policy that stands for a windowing mode: an app is headless while it has no
@@ -214,7 +398,22 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
     }
 }
 
+struct InitialWindow {
+    renderer: Option<Task<Result<renderer::PreparedRenderer>>>,
+}
+
 impl MacPlatform {
+    pub fn with_initial_window() -> Self {
+        let platform = Self::new(false);
+        let renderer = platform
+            .background_executor()
+            .spawn(async { autoreleasepool(|_| renderer::PreparedRenderer::new()) });
+        platform.0.lock().initial_window = Some(InitialWindow {
+            renderer: Some(renderer),
+        });
+        platform
+    }
+
     pub fn new(headless: bool) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
         let dispatcher = Arc::new(AppleDispatcher::new());
@@ -232,9 +431,6 @@ impl MacPlatform {
             Arc::new(gpui::NoopTextSystem::new())
         };
 
-        let keyboard_layout = MacKeyboardLayout::new();
-        let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
-
         let state = Mutex::new(MacPlatformState {
             headless,
             activation_policy: ActivationPolicy::Regular,
@@ -243,6 +439,7 @@ impl MacPlatform {
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             renderer_context: renderer::Context::default(),
+            initial_window: None,
             general_pasteboard: Pasteboard::general(),
             find_pasteboard: Pasteboard::find(),
             reopen: None,
@@ -250,7 +447,9 @@ impl MacPlatform {
             menu_command: None,
             validate_menu_command: None,
             will_open_menu: None,
-            menu_actions: Default::default(),
+            app_menu_actions: MenuActions::default(),
+            dock_menu_actions: MenuActions::default(),
+            windows_menu: None,
             open_urls: None,
             finish_launching: None,
             dock_menu: None,
@@ -262,7 +461,7 @@ impl MacPlatform {
             on_system_wake: None,
             system_power_observers_registered: false,
             menus: None,
-            keyboard_mapper,
+            keyboard_mapper: Rc::default(),
             cursor_visible: Arc::new(AtomicBool::new(true)),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
         });
@@ -271,33 +470,25 @@ impl MacPlatform {
 
     unsafe fn create_menu_bar(
         &self,
-        menus: &Vec<Menu>,
-        delegate: *mut AnyObject,
-        actions: &mut Vec<Box<dyn Action>>,
-        keymap: &Keymap,
+        menus: &[Menu],
+        build: &mut MenuBuild<'_>,
     ) -> Retained<NSMenu> {
         unsafe {
-            let application_menu = NSMenu::new(self.1);
-            let _: () = msg_send![&application_menu, setDelegate: delegate];
+            let application_menu: Retained<NSMenu> = msg_send![MENU_CLASS, new];
+            application_menu.setAutoenablesItems(false);
+            let _: () = msg_send![&application_menu, setDelegate: build.delegate];
 
-            for menu_config in menus {
-                let menu = NSMenu::new(self.1);
-                let menu_title = NSString::from_str(&menu_config.name);
-                menu.setTitle(&menu_title);
-                let _: () = msg_send![&menu, setDelegate: delegate];
+            let explicit_window_menu = menus.iter().any(|menu| menu.window_menu);
+            for config in menus {
+                let menu = self.create_submenu(config, build, true);
+                let item = NSMenuItem::new(self.1);
+                item.setTitle(&menu.title());
+                item.setSubmenu(Some(&menu));
+                application_menu.addItem(&item);
+                item.setEnabled(!config.disabled);
 
-                for item_config in &menu_config.items {
-                    menu.addItem(&self.create_menu_item(item_config, delegate, actions, keymap));
-                }
-
-                let menu_item = NSMenuItem::new(self.1);
-                menu_item.setTitle(&menu_title);
-                menu_item.setSubmenu(Some(&menu));
-                application_menu.addItem(&menu_item);
-
-                if menu_config.name == "Window" {
-                    let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-                    let _: () = msg_send![app, setWindowsMenu: &*menu];
+                if config.window_menu || (!explicit_window_menu && config.name == "Window") {
+                    build.windows_menu = Some(WindowsMenu::new(menu));
                 }
             }
 
@@ -308,30 +499,42 @@ impl MacPlatform {
     unsafe fn create_dock_menu(
         &self,
         menu_items: Vec<MenuItem>,
-        delegate: *mut AnyObject,
-        actions: &mut Vec<Box<dyn Action>>,
-        keymap: &Keymap,
+        build: &mut MenuBuild<'_>,
     ) -> Retained<NSMenu> {
         unsafe {
             let dock_menu = NSMenu::new(self.1);
-            let _: () = msg_send![&dock_menu, setDelegate: delegate];
-            for item_config in menu_items {
-                dock_menu.addItem(&self.create_menu_item(&item_config, delegate, actions, keymap));
+            let _: () = msg_send![&dock_menu, setDelegate: build.delegate];
+            for item in &menu_items {
+                dock_menu.addItem(&self.create_menu_item(item, build, true));
             }
 
             dock_menu
         }
     }
 
+    unsafe fn create_submenu(
+        &self,
+        config: &Menu,
+        build: &mut MenuBuild<'_>,
+        enabled: bool,
+    ) -> Retained<NSMenu> {
+        unsafe {
+            let menu = NSMenu::new(self.1);
+            menu.setTitle(&NSString::from_str(&config.name));
+            let _: () = msg_send![&menu, setDelegate: build.delegate];
+            for item in &config.items {
+                menu.addItem(&self.create_menu_item(item, build, enabled && !config.disabled));
+            }
+            menu
+        }
+    }
+
     unsafe fn create_menu_item(
         &self,
         item: &MenuItem,
-        delegate: *mut AnyObject,
-        actions: &mut Vec<Box<dyn Action>>,
-        keymap: &Keymap,
+        build: &mut MenuBuild<'_>,
+        enabled: bool,
     ) -> Retained<NSMenuItem> {
-        static DEFAULT_CONTEXT: OnceLock<Vec<KeyContext>> = OnceLock::new();
-
         unsafe {
             match item {
                 MenuItem::Separator => NSMenuItem::separatorItem(self.1),
@@ -342,130 +545,71 @@ impl MacPlatform {
                     checked,
                     disabled,
                 } => {
-                    // Note that this is intentionally using earlier bindings, whereas typically
-                    // later ones take display precedence. See the discussion on
-                    // https://github.com/zed-industries/zed/issues/23621
-                    let keystrokes = keymap
-                        .bindings_for_action(action.as_ref())
-                        .find_or_first(|binding| {
-                            binding.predicate().is_none_or(|predicate| {
-                                predicate.eval(DEFAULT_CONTEXT.get_or_init(|| {
-                                    let mut workspace_context =
-                                        KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
-                                    workspace_context.add("Workspace");
-                                    let mut pane_context =
-                                        KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
-                                    pane_context.add("Pane");
-                                    let mut editor_context =
-                                        KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
-                                    editor_context.add("Editor");
-
-                                    pane_context.extend(&editor_context);
-                                    workspace_context.extend(&pane_context);
-                                    vec![workspace_context]
-                                }))
-                            })
-                        })
-                        .map(|binding| binding.keystrokes());
-
-                    let selector = match os_action {
-                        Some(gpui::OsAction::Cut) => sel!(cut:),
-                        Some(gpui::OsAction::Copy) => sel!(copy:),
-                        Some(gpui::OsAction::Paste) => sel!(paste:),
-                        Some(gpui::OsAction::SelectAll) => sel!(selectAll:),
-                        // "undo:" and "redo:" are always disabled in our case, as
-                        // we don't have a NSTextView/NSTextField to enable them on.
-                        Some(gpui::OsAction::Undo) => sel!(handleGPUIMenuItem:),
-                        Some(gpui::OsAction::Redo) => sel!(handleGPUIMenuItem:),
-                        None => sel!(handleGPUIMenuItem:),
-                    };
-
-                    let item;
-                    if let Some(keystrokes) = keystrokes {
-                        if keystrokes.len() == 1 {
-                            let keystroke = &keystrokes[0];
-                            let mut mask = NSEventModifierFlags::empty();
-                            for (modifier, flag) in &[
-                                (
-                                    keystroke.modifiers().platform,
-                                    NSEventModifierFlags::Command,
-                                ),
-                                (keystroke.modifiers().control, NSEventModifierFlags::Control),
-                                (keystroke.modifiers().alt, NSEventModifierFlags::Option),
-                                (keystroke.modifiers().shift, NSEventModifierFlags::Shift),
-                            ] {
-                                if *modifier {
-                                    mask |= *flag;
-                                }
-                            }
-
-                            item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(self.1),
-                                &NSString::from_str(name),
-                                Some(selector),
-                                &NSString::from_str(
-                                    key_to_menu_equivalent(keystroke.key()).as_ref(),
-                                ),
-                            );
-                            if Self::os_version() >= Version::new(12, 0, 0) {
-                                item.setAllowsAutomaticKeyEquivalentLocalization(false);
-                            }
-                            item.setKeyEquivalentModifierMask(mask);
-                        } else {
-                            item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(self.1),
-                                &NSString::from_str(name),
-                                Some(selector),
-                                &NSString::from_str(""),
-                            );
+                    let (selector, editor_action) = match os_action {
+                        Some(OsAction::Cut) => (sel!(cut:), true),
+                        Some(OsAction::Copy) => (sel!(copy:), true),
+                        Some(OsAction::Paste) => (sel!(paste:), true),
+                        Some(OsAction::SelectAll) => (sel!(selectAll:), true),
+                        Some(OsAction::Undo | OsAction::Redo) => (sel!(handleGPUIMenuItem:), true),
+                        Some(OsAction::About) => (sel!(orderFrontStandardAboutPanel:), false),
+                        Some(OsAction::BringAllToFront) => (sel!(arrangeInFront:), false),
+                        Some(OsAction::StartDictation) => (sel!(startDictation:), false),
+                        Some(OsAction::ShowCharacterPalette) => {
+                            (sel!(orderFrontCharacterPalette:), false)
                         }
-                    } else {
-                        item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                            NSMenuItem::alloc(self.1),
-                            &NSString::from_str(name),
-                            Some(selector),
-                            &NSString::from_str(""),
-                        );
-                    }
+                        None => (sel!(handleGPUIMenuItem:), false),
+                    };
+                    let equivalent =
+                        menu_key_equivalent(build.keymap, action.as_ref(), editor_action);
+                    let key = equivalent
+                        .as_ref()
+                        .map_or("", |equivalent| equivalent.key.as_ref());
+                    let enabled = enabled && !disabled;
+                    let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(self.1),
+                        &NSString::from_str(name),
+                        enabled.then_some(selector),
+                        &NSString::from_str(key),
+                    );
 
+                    if let Some(equivalent) = &equivalent {
+                        if Self::os_version() >= Version::new(12, 0, 0) {
+                            item.setAllowsAutomaticKeyEquivalentLocalization(false);
+                        }
+                        item.setKeyEquivalentModifierMask(equivalent.mask);
+                    }
                     if *checked {
                         item.setState(NSControlStateValueOn);
                     }
-                    item.setEnabled(!disabled);
-
-                    let tag = actions.len() as NSInteger;
-                    item.setTag(tag);
-                    actions.push(action.boxed_clone());
+                    item.setEnabled(enabled);
+                    if enabled && (os_action.is_none() || editor_action) {
+                        item.setTag(build.actions.add(
+                            action.as_ref(),
+                            equivalent.is_some_and(|key| key.gpui_handles_key),
+                        ));
+                    }
                     item
                 }
-                MenuItem::Submenu(Menu {
-                    name,
-                    items,
-                    disabled,
-                }) => {
+                MenuItem::Submenu(config) => {
                     let item = NSMenuItem::new(self.1);
-                    let submenu = NSMenu::new(self.1);
-                    let _: () = msg_send![&submenu, setDelegate: delegate];
-                    for item in items {
-                        submenu.addItem(&self.create_menu_item(item, delegate, actions, keymap));
-                    }
+                    let submenu = self.create_submenu(config, build, enabled);
                     item.setSubmenu(Some(&submenu));
-                    item.setEnabled(!disabled);
-                    item.setTitle(&NSString::from_str(name));
+                    item.setEnabled(enabled && !config.disabled);
+                    item.setTitle(&submenu.title());
                     item
                 }
                 MenuItem::SystemMenu(OsMenu { name, menu_type }) => {
                     let item = NSMenuItem::new(self.1);
                     let submenu = NSMenu::new(self.1);
-                    let _: () = msg_send![&submenu, setDelegate: delegate];
+                    let title = NSString::from_str(name);
+                    submenu.setTitle(&title);
+                    let _: () = msg_send![&submenu, setDelegate: build.delegate];
                     item.setSubmenu(Some(&submenu));
-                    item.setTitle(&NSString::from_str(name));
+                    item.setTitle(&title);
+                    item.setEnabled(enabled);
 
                     match menu_type {
-                        SystemMenuType::Services => {
-                            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-                            let _: () = msg_send![app, setServicesMenu: &*item];
-                        }
+                        SystemMenuType::Services => build.services_menu = Some(submenu),
                     }
 
                     item
@@ -486,8 +630,13 @@ impl MacPlatform {
     // Before the app finishes launching there is no delegate yet;
     // `did_finish_launching` registers the observers then.
     fn ensure_system_power_observers(&self) {
-        if self.0.lock().system_power_observers_registered {
-            return;
+        {
+            let state = self.0.lock();
+            if state.system_power_observers_registered
+                || (state.initial_window.is_some() && !state.application_created)
+            {
+                return;
+            }
         }
 
         // The shared application must be created through `APP_CLASS`, or `run`
@@ -526,6 +675,11 @@ impl Platform for MacPlatform {
         self.0.lock().text_system.clone()
     }
 
+    fn opening_initial_window(&self) -> bool {
+        let state = self.0.lock();
+        state.application_created && state.initial_window.is_some()
+    }
+
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
         let mut state = self.0.lock();
         if state.headless {
@@ -561,6 +715,17 @@ impl Platform for MacPlatform {
             mac_platform_ivar(&*app_delegate)
                 .load_ptr::<*mut c_void>(&*app_delegate)
                 .write(self_ptr);
+
+            if self.opening_initial_window() {
+                let launch = self.0.lock().finish_launching.take();
+                if let Some(launch) = launch {
+                    autoreleasepool(|_| {
+                        launch();
+                        let _: () = msg_send![class!(CATransaction), flush];
+                    });
+                }
+                self.0.lock().initial_window = None;
+            }
 
             autoreleasepool(|_| {
                 let _: () = msg_send![app, run];
@@ -710,6 +875,12 @@ impl Platform for MacPlatform {
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
+        {
+            let state = self.0.lock();
+            if state.initial_window.is_some() && !state.application_created {
+                return Vec::new();
+            }
+        }
         MacDisplay::all()
             .map(|screen| Rc::new(screen) as Rc<_>)
             .collect()
@@ -740,15 +911,23 @@ impl Platform for MacPlatform {
             return Err(PopupNotSupportedError.into());
         }
 
-        let (cursor_visible, foreground_executor, background_executor, renderer_context) = {
-            let guard = self.0.lock();
+        let (cursor_visible, foreground_executor, background_executor, renderer_context, prepared) = {
+            let mut guard = self.0.lock();
             (
                 guard.cursor_visible.clone(),
                 guard.foreground_executor.clone(),
                 guard.background_executor.clone(),
                 guard.renderer_context.clone(),
+                guard
+                    .initial_window
+                    .as_mut()
+                    .and_then(|initial| initial.renderer.take()),
             )
         };
+        let prepared = prepared
+            .and_then(FutureExt::now_or_never)
+            .unwrap_or_else(renderer::PreparedRenderer::new)?;
+        let renderer = prepared.create_renderer(renderer_context, false, options.use_display_p3);
 
         let is_fullscreen = matches!(options.window_bounds, gpui::WindowBounds::Fullscreen(_));
         let window = MacWindow::open(
@@ -757,7 +936,7 @@ impl Platform for MacPlatform {
             cursor_visible,
             foreground_executor,
             background_executor,
-            renderer_context,
+            renderer,
             self.1,
         )?;
         if is_fullscreen {
@@ -1149,7 +1328,7 @@ impl Platform for MacPlatform {
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
-        Box::new(MacKeyboardLayout::new())
+        Box::new(self.0.lock().keyboard_mapper.layout.clone())
     }
 
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
@@ -1168,15 +1347,22 @@ impl Platform for MacPlatform {
 
     fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
         unsafe {
-            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
+            let app: Retained<NSApplication> = msg_send![APP_CLASS, sharedApplication];
+            let delegate: *mut AnyObject = msg_send![&app, delegate];
             let mut state = self.0.lock();
-            let actions = &mut state.menu_actions;
-            let delegate: *mut AnyObject = msg_send![app, delegate];
-            let menu = self.create_menu_bar(&menus, delegate, actions, keymap);
+            let mut build = MenuBuild::new(delegate, keymap, state.next_menu_action_tag());
+            let menu = self.create_menu_bar(&menus, &mut build);
+            state.app_menu_actions = build.actions;
+            state.windows_menu = build.windows_menu.clone();
+            state.menus = Some(menus.into_iter().map(Menu::owned).collect());
             drop(state);
-            let _: () = msg_send![app, setMainMenu: &*menu];
+            app.setServicesMenu(build.services_menu.as_deref());
+            app.setWindowsMenu(build.windows_menu.as_ref().map(|menu| &*menu.native));
+            app.setMainMenu(Some(&menu));
+            if let Some(windows_menu) = build.windows_menu {
+                windows_menu.order_first_group();
+            }
         }
-        self.0.lock().menus = Some(menus.into_iter().map(|menu| menu.owned()).collect());
     }
 
     fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
@@ -1185,11 +1371,16 @@ impl Platform for MacPlatform {
 
     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap) {
         unsafe {
-            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
+            let app: Retained<NSApplication> = msg_send![APP_CLASS, sharedApplication];
+            let delegate: *mut AnyObject = msg_send![&app, delegate];
             let mut state = self.0.lock();
-            let actions = &mut state.menu_actions;
-            let delegate: *mut AnyObject = msg_send![app, delegate];
-            state.dock_menu = Some(self.create_dock_menu(menu, delegate, actions, keymap));
+            let mut build = MenuBuild::new(delegate, keymap, state.next_menu_action_tag());
+            state.dock_menu = Some(self.create_dock_menu(menu, &mut build));
+            state.dock_menu_actions = build.actions;
+            drop(state);
+            if let Some(services_menu) = build.services_menu {
+                app.setServicesMenu(Some(&services_menu));
+            }
         }
     }
 
@@ -1430,8 +1621,7 @@ extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject)
 extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let platform = unsafe { get_mac_platform(this) };
     let mut lock = platform.0.lock();
-    let keyboard_layout = MacKeyboardLayout::new();
-    lock.keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
+    lock.keyboard_mapper = Rc::default();
     if let Some(mut callback) = lock.on_keyboard_layout_change.take() {
         drop(lock);
         callback();
@@ -1455,6 +1645,7 @@ extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *m
 
     extern "C" fn on_screen_parameters_change(context: *mut c_void) {
         let platform = unsafe { &*(context as *const MacPlatform) };
+        MacWindow::refresh_hdr_windows(platform.1);
         let callback = platform.0.lock().on_displays_changed.take();
         if let Some(mut callback) = callback {
             callback();
@@ -1530,22 +1721,24 @@ extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls
     }
 }
 
+unsafe fn menu_item_tag(item: *mut AnyObject) -> Option<NSInteger> {
+    unsafe { item.as_ref() }?
+        .downcast_ref::<NSMenuItem>()
+        .map(NSMenuItem::tag)
+}
+
 extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyObject) {
     unsafe {
+        let Some(tag) = menu_item_tag(item) else {
+            return;
+        };
         let platform = get_mac_platform(this);
         let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.menu_command.take() {
-            let tag: NSInteger = if item.is_null() {
-                0
-            } else {
-                msg_send![item, tag]
-            };
-            let index = tag as usize;
-            if let Some(action) = lock.menu_actions.get(index) {
-                let action = action.boxed_clone();
-                drop(lock);
-                callback(&*action);
-            }
+        if let Some(action) = lock.menu_action(tag).map(|item| item.action.boxed_clone())
+            && let Some(mut callback) = lock.menu_command.take()
+        {
+            drop(lock);
+            callback(action.as_ref());
             platform.0.lock().menu_command.get_or_insert(callback);
         }
     }
@@ -1553,28 +1746,29 @@ extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyOb
 
 extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut AnyObject) -> Bool {
     unsafe {
-        let mut result = false;
+        let Some(tag) = menu_item_tag(item) else {
+            return Bool::NO;
+        };
         let platform = get_mac_platform(this);
         let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.validate_menu_command.take() {
-            let tag: NSInteger = if item.is_null() {
-                0
-            } else {
-                msg_send![item, tag]
-            };
-            let index = tag as usize;
-            if let Some(action) = lock.menu_actions.get(index) {
-                let action = action.boxed_clone();
-                drop(lock);
-                result = callback(action.as_ref());
-            }
-            platform
-                .0
-                .lock()
-                .validate_menu_command
-                .get_or_insert(callback);
+        let Some(item) = lock.menu_action(tag) else {
+            return Bool::NO;
+        };
+        if item.gpui_handles_key && MENU_KEY_LOOKUP.get() {
+            return Bool::NO;
         }
-        result.to_objc()
+        let action = item.action.boxed_clone();
+        let Some(mut callback) = lock.validate_menu_command.take() else {
+            return Bool::NO;
+        };
+        drop(lock);
+        let enabled = callback(action.as_ref());
+        platform
+            .0
+            .lock()
+            .validate_menu_command
+            .get_or_insert(callback);
+        enabled.to_objc()
     }
 }
 
@@ -1587,6 +1781,16 @@ extern "C-unwind" fn menu_will_open(this: &AnyObject, _: Sel, _: *mut AnyObject)
             callback();
             platform.0.lock().will_open_menu.get_or_insert(callback);
         }
+    }
+}
+
+extern "C-unwind" fn menu_needs_update(this: &AnyObject, _: Sel, native: *mut AnyObject) {
+    let platform = unsafe { get_mac_platform(this) };
+    let windows_menu = platform.0.lock().windows_menu.clone();
+    if let Some(menu) = windows_menu
+        && Retained::as_ptr(&menu.native).cast::<AnyObject>() == native
+    {
+        menu.order_first_group();
     }
 }
 

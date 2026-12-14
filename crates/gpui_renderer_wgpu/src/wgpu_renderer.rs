@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -67,7 +67,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    output_encoding: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -213,6 +213,7 @@ struct CachedTextureBindGroup {
 
 struct WgpuRendererCore {
     resources: WgpuResources,
+    output_encoding: u32,
     atlas: Arc<WgpuAtlas>,
     gamma_offset: u64,
     instance_data_capacity: u64,
@@ -251,11 +252,17 @@ pub struct WgpuRenderer {
     /// Shared GPU context for device recovery coordination (unused on WASM).
     #[allow(dead_code)]
     context: Option<GpuContext>,
-    /// Compositor GPU hint for adapter selection (unused on WASM).
     #[allow(dead_code)]
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
+    #[cfg(target_os = "linux")]
+    sdr_formats: SurfaceFormats,
+    #[cfg(target_os = "linux")]
+    hdr_format: Option<(wgpu::TextureFormat, wgpu::SurfaceColorSpace)>,
+    transparent: bool,
+    #[allow(dead_code)]
+    preferred_present_mode: Option<wgpu::PresentMode>,
     atlas: Arc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
@@ -400,15 +407,18 @@ impl WgpuRenderer {
                 context.check_compatible_with_surface(&surface)?;
                 context
             }
-            None => ctx_ref.insert(WgpuContext::new(
+            None => ctx_ref.insert(WgpuContext::new_with_options(
                 instance,
                 &surface,
                 &config,
                 compositor_gpu,
+                Some(window_handle.as_raw()),
+                false,
             )?),
         };
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
+        let compositor_gpu = compositor_gpu.or(context.compositor_gpu);
 
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
@@ -561,12 +571,42 @@ impl WgpuRenderer {
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
+        #[cfg(target_os = "linux")]
+        let hdr_format = {
+            use wgpu::{
+                SurfaceColorSpace as Space, SurfaceColorSpaces as Spaces, TextureFormat as Format,
+            };
+            let caps = surface.get_capabilities(&context.adapter);
+            let hdr = if context.adapter.get_info().backend != wgpu::Backend::Vulkan {
+                None
+            } else if caps
+                .color_spaces(Format::Rgba16Float)
+                .contains(Spaces::EXTENDED_SRGB_LINEAR)
+            {
+                Some((Format::Rgba16Float, Space::ExtendedSrgbLinear))
+            } else if caps
+                .color_spaces(Format::Rgb10a2Unorm)
+                .contains(Spaces::BT2100_PQ)
+            {
+                Some((Format::Rgb10a2Unorm, Space::Bt2100Pq))
+            } else {
+                None
+            };
+            atlas.set_hdr_surface(hdr.is_some());
+            hdr
+        };
 
         Ok(Self {
             context: gpu_context,
             compositor_gpu,
             state: RendererState::Ready { surface, core },
+            #[cfg(target_os = "linux")]
+            sdr_formats: SurfaceFormats::of(&surface_config),
+            #[cfg(target_os = "linux")]
+            hdr_format,
             surface_config,
+            transparent: config.transparent,
+            preferred_present_mode: config.preferred_present_mode,
             atlas,
             transparent_alpha_mode,
             opaque_alpha_mode,
@@ -1089,6 +1129,7 @@ impl WgpuRenderer {
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
+        self.transparent = transparent;
         let new_alpha_mode = if transparent {
             self.transparent_alpha_mode
         } else {
@@ -1185,6 +1226,36 @@ impl WgpuRenderer {
             self.failed_frame_count = 0;
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(hdr) = self.hdr_format {
+            let requested = scene.polychrome_sprites.iter().any(|sprite| {
+                sprite.tile.texture_id.kind == gpui::AtlasTextureKind::Video
+                    && sprite.tile.tile_id.0 != 0
+            });
+            let (formats, space) = if requested {
+                (
+                    SurfaceFormats {
+                        texture: hdr.0,
+                        view: hdr.0,
+                    },
+                    hdr.1,
+                )
+            } else {
+                (self.sdr_formats, wgpu::SurfaceColorSpace::Auto)
+            };
+            if self.surface_config.color_space != space {
+                self.surface_config.color_space = space;
+                self.surface_config.format = formats.texture;
+                self.surface_config.view_formats = formats.view_formats();
+                core.output_encoding = match space {
+                    wgpu::SurfaceColorSpace::ExtendedSrgbLinear => 1,
+                    wgpu::SurfaceColorSpace::Bt2100Pq => 2,
+                    _ => 0,
+                };
+                core.rebuild_pipelines(formats.view, self.surface_config.alpha_mode);
+                surface.configure(&core.resources.device, &self.surface_config);
+            }
+        }
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -1241,7 +1312,7 @@ impl WgpuRendererCore {
     ) -> Self {
         let device = Arc::clone(&context.device);
         let queue = Arc::clone(&context.queue);
-        let rendering_params = RenderingParameters::new();
+        let rendering_params = RenderingParameters::shared();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
@@ -1334,6 +1405,7 @@ impl WgpuRendererCore {
         let max_texture_size = device.limits().max_texture_dimension_2d;
 
         Self {
+            output_encoding: 0,
             resources: WgpuResources {
                 device,
                 queue,
@@ -1458,14 +1530,20 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            output_encoding: self.output_encoding,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
             0,
             bytemuck::bytes_of(&globals),
         );
-        self.prepare_texture_bind_groups(scene);
+        #[cfg(target_os = "linux")]
+        let mut video_uses = SmallVec::new();
+        self.prepare_texture_bind_groups(
+            scene,
+            #[cfg(target_os = "linux")]
+            &mut video_uses,
+        );
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1624,7 +1702,12 @@ impl WgpuRendererCore {
 
         self.resources()
             .queue
-            .submit(std::iter::once(encoder.finish()));
+            .submit(std::iter::once(encoder.finish()))
+            .context("frame submission did not start")?;
+        #[cfg(target_os = "linux")]
+        if !video_uses.is_empty() {
+            self.atlas.retain_video_frames(video_uses);
+        }
         Ok(())
     }
 
@@ -1728,7 +1811,11 @@ impl WgpuRendererCore {
             })
     }
 
-    fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
+    fn prepare_texture_bind_groups(
+        &mut self,
+        scene: &Scene,
+        #[cfg(target_os = "linux")] video_uses: &mut SmallVec<[video_frame::linux::GpuUse; 1]>,
+    ) {
         let mut texture_ids = SmallVec::<[AtlasTextureId; 8]>::new();
         for batch in scene.batches() {
             let texture_id = match batch {
@@ -1753,6 +1840,10 @@ impl WgpuRendererCore {
                     .remove(&texture_id);
                 continue;
             };
+            #[cfg(target_os = "linux")]
+            if let Some(frame) = texture_info.shared_frame {
+                video_uses.push(frame.gpu_use());
+            }
             let is_current = self
                 .resources()
                 .atlas_texture_bind_groups
@@ -2191,7 +2282,9 @@ impl WgpuRenderer {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
+        self.transparent = config.transparent;
         if let Some(mode) = config.preferred_present_mode {
+            self.preferred_present_mode = Some(mode);
             self.surface_config.present_mode = mode;
         }
 
@@ -2263,8 +2356,8 @@ impl WgpuRenderer {
                 width: gpui::DevicePixels(self.surface_config.width as i32),
                 height: gpui::DevicePixels(self.surface_config.height as i32),
             },
-            transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
-            preferred_present_mode: Some(self.surface_config.present_mode),
+            transparent: self.transparent,
+            preferred_present_mode: self.preferred_present_mode,
         };
 
         let surface = if needs_new_context {
@@ -2282,11 +2375,13 @@ impl WgpuRenderer {
 
             let instance = WgpuContext::instance(Some(Box::new(window.clone())));
             let surface = create_surface(&instance, window_handle.as_raw())?;
-            let new_context = WgpuContext::new_rejecting_software(
+            let new_context = WgpuContext::new_with_options(
                 instance,
                 &surface,
                 &config,
                 self.compositor_gpu,
+                Some(window_handle.as_raw()),
+                true,
             )?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface
@@ -2862,7 +2957,8 @@ fn create_surface(
     }
 }
 
-struct RenderingParameters {
+#[derive(Clone, Copy)]
+pub(crate) struct RenderingParameters {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
     subpixel_enhanced_contrast: f32,
@@ -2896,6 +2992,32 @@ impl RenderingParameters {
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
         }
+    }
+
+    fn shared() -> Self {
+        static SETTINGS: OnceLock<RenderingParameters> = OnceLock::new();
+        *SETTINGS.get_or_init(Self::new)
+    }
+
+    pub(crate) fn outline_coverage(subpixel: bool) -> &'static [f32; 256] {
+        static GRAYSCALE: OnceLock<[f32; 256]> = OnceLock::new();
+        static SUBPIXEL: OnceLock<[f32; 256]> = OnceLock::new();
+        let table = if subpixel { &SUBPIXEL } else { &GRAYSCALE };
+        table.get_or_init(|| {
+            let settings = Self::shared();
+            let contrast = if subpixel {
+                settings.subpixel_enhanced_contrast
+            } else {
+                settings.grayscale_enhanced_contrast
+            };
+            let [_, gamma_linear, _, gamma_constant] = settings.gamma_ratios;
+            std::array::from_fn(|value| {
+                let alpha = value as f32 / 255.;
+                let contrasted = alpha * (contrast + 1.) / (alpha * contrast + 1.);
+                let correction = gamma_linear * contrasted + gamma_constant;
+                (contrasted + contrasted * (1. - contrasted) * correction).clamp(0., 1.)
+            })
+        })
     }
 }
 

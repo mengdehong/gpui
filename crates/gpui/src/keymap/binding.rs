@@ -12,6 +12,7 @@ pub struct KeyBinding {
     pub(crate) keystrokes: SmallVec<[KeybindingKeystroke; 2]>,
     pub(crate) context_predicate: Option<Rc<KeyBindingContextPredicate>>,
     pub(crate) meta: Option<KeyBindingMetaIndex>,
+    menu_only: bool,
     /// The json input string used when building the keybinding, if any
     pub(crate) action_input: Option<SharedString>,
 }
@@ -23,6 +24,7 @@ impl Clone for KeyBinding {
             keystrokes: self.keystrokes.clone(),
             context_predicate: self.context_predicate.clone(),
             meta: self.meta,
+            menu_only: self.menu_only,
             action_input: self.action_input.clone(),
         }
     }
@@ -93,8 +95,20 @@ impl KeyBinding {
             action,
             context_predicate,
             meta: None,
+            menu_only: false,
             action_input,
         })
+    }
+
+    #[allow(missing_docs)]
+    pub fn for_menu(mut self) -> Self {
+        self.menu_only = true;
+        self
+    }
+
+    #[allow(missing_docs)]
+    pub fn is_menu_only(&self) -> bool {
+        self.menu_only
     }
 
     /// Set the metadata for this binding.
@@ -110,7 +124,7 @@ impl KeyBinding {
 
     /// Check if the given keystrokes match this binding.
     pub fn match_keystrokes(&self, typed: &[impl AsKeystroke]) -> Option<bool> {
-        if self.keystrokes.len() < typed.len() {
+        if self.menu_only || self.keystrokes.len() < typed.len() {
             return None;
         }
 
