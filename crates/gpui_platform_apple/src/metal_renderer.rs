@@ -138,6 +138,12 @@ pub fn has_hdr_video(scene: &Scene) -> bool {
     })
 }
 
+struct BackgroundLayer {
+    identity: Rc<()>,
+    texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    opaque: bool,
+}
+
 struct VideoGeometry {
     identity: Rc<()>,
     bindings: InstanceBindings,
@@ -166,6 +172,7 @@ impl FrameBuffer {
 }
 
 pub struct MetalRenderer {
+    background: Option<BackgroundLayer>,
     video_geometry: Option<VideoGeometry>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
@@ -294,6 +301,7 @@ impl MetalRenderer {
 }
 
 struct MetalPipelines {
+    background_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -352,6 +360,12 @@ impl MetalPipelines {
                 blending,
             )
         };
+        let background_pipeline_state = pipeline(
+            "background",
+            "background_vertex",
+            "background_fragment",
+            false,
+        )?;
         let path_tiles_pipeline_state =
             pipeline("path_tiles", "path_tile_vertex", "path_tile_fragment", true)?;
         let shadows_pipeline_state = pipeline("shadows", "shadow_vertex", "shadow_fragment", true)?;
@@ -414,6 +428,7 @@ impl MetalPipelines {
             path_tiles_pipeline_state,
             shadows_pipeline_state,
             quads_pipeline_state,
+            background_pipeline_state,
             opaque_quads_pipeline_state,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
@@ -550,6 +565,7 @@ impl PreparedRenderer {
             supports_shared_storage,
         ));
         MetalRenderer {
+            background: None,
             video_geometry: None,
             device: self.device,
             layer,
@@ -778,6 +794,41 @@ impl MetalRenderer {
                 self.surface_sizes.extend(sizes);
             }
         }
+        let Some((identity, base, foreground)) = scene.raster_layers(viewport_size) else {
+            self.background = None;
+            return self.encode_scene(scene, texture, viewport_size);
+        };
+        if !self.background.as_ref().is_some_and(|layer| {
+            Rc::ptr_eq(identity, &layer.identity)
+                && layer.opaque == self.opaque
+                && layer.texture.width() == texture.width()
+                && layer.texture.height() == texture.height()
+                && layer.texture.pixelFormat() == texture.pixelFormat()
+        }) {
+            self.background = None;
+            let descriptor = Self::matching_descriptor(texture);
+            descriptor.setPixelFormat(texture.pixelFormat());
+            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            descriptor.setStorageMode(MTLStorageMode::Private);
+            let Some(snapshot) = self.device.newTextureWithDescriptor(&descriptor) else {
+                return self.encode_scene(scene, texture, viewport_size);
+            };
+            self.encode_scene(base, &snapshot, viewport_size)?.commit();
+            self.background = Some(BackgroundLayer {
+                identity: identity.clone(),
+                texture: snapshot,
+                opaque: self.opaque,
+            });
+        }
+        self.encode_scene(foreground, texture, viewport_size)
+    }
+
+    fn encode_scene(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let identity = scene.video_geometry();
         let mut geometry = self.video_geometry.take();
         if let Some(old) =
@@ -1060,6 +1111,17 @@ impl MetalRenderer {
                 mem::size_of_val(&depth_scale),
                 GlobalInputIndex::DepthScale as usize,
             );
+            if let Some(background) = &self.background {
+                command_encoder.setRenderPipelineState(&self.pipelines().background_pipeline_state);
+                command_encoder.setFragmentTexture_atIndex(Some(&background.texture), 0);
+                command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType::Triangle,
+                    0,
+                    3,
+                    1,
+                    0,
+                );
+            }
         }
 
         self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
@@ -1146,6 +1208,18 @@ impl MetalRenderer {
         Ok(command_buffer)
     }
 
+    fn matching_descriptor(
+        target: &ProtocolObject<dyn MTLTexture>,
+    ) -> Retained<MTLTextureDescriptor> {
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: The size is the size of an existing render target, which the device supports.
+        unsafe {
+            descriptor.setWidth(target.width());
+            descriptor.setHeight(target.height());
+        }
+        descriptor
+    }
+
     fn depth_texture_matching(
         &mut self,
         target: &ProtocolObject<dyn MTLTexture>,
@@ -1156,12 +1230,7 @@ impl MetalRenderer {
         {
             return Ok(depth_texture.clone());
         }
-        let descriptor = MTLTextureDescriptor::new();
-        // SAFETY: The size is the size of an existing render target, which the device supports.
-        unsafe {
-            descriptor.setWidth(target.width());
-            descriptor.setHeight(target.height());
-        }
+        let descriptor = Self::matching_descriptor(target);
         descriptor.setPixelFormat(MTLPixelFormat::Depth32Float);
         descriptor.setUsage(MTLTextureUsage::RenderTarget);
         // The depth buffer never leaves its render pass, so Apple GPUs can keep

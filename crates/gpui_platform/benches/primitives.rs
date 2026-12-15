@@ -432,12 +432,90 @@ fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     cx.run_until_idle();
 }
 
+struct Player {
+    x: usize,
+    count: usize,
+}
+
+impl Render for Player {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.count;
+        let player = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let label = SharedString::from("Episode 12");
+                for i in 0..count {
+                    let width = bounds.size.width / 20.;
+                    let height = bounds.size.height / (count.div_ceil(20) as f32);
+                    let rect = Bounds::new(
+                        point(width * (i % 20) as f32, height * (i / 20) as f32),
+                        size(width, height),
+                    );
+                    window.paint_quad(fill(rect, gpui::rgb(0x293042)).corner_radii(px(5.)));
+                    paint(
+                        &Rectangle {
+                            bounds: Bounds::new(rect.origin, size(width, px(12.))),
+                            background: gpui::black().into(),
+                            color: gpui::white(),
+                            kind: Kind::Text(label.clone()),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                window.paint_region(bounds, cx, move |window, cx| {
+                    let x = player.upgrade().expect("player is alive").read(cx).x;
+                    paint(
+                        &Rectangle {
+                            bounds: Bounds::new(
+                                point(px(x as f32), px(40.)),
+                                size(px(240.), px(24.)),
+                            ),
+                            background: gpui::black().into(),
+                            color: gpui::white(),
+                            kind: Kind::Text("moving overlay".into()),
+                        },
+                        window,
+                        cx,
+                    );
+                    false
+                });
+            },
+        )
+        .size_full()
+    }
+}
+
+#[gpui::bench(inputs = [30usize, 300, 900], input_name = "controls", group = "Primitives/retained", fps = 120)]
+fn moving_overlay(count: &usize, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    let root = window.update(|window, cx| {
+        window.replace_root(cx, |_, _| Player {
+            x: 0,
+            count: *count,
+        })
+    });
+    cx.run_until_idle();
+    cx.bench_renderer(root, |player, window, cx| {
+        player.x = (player.x + 1) % 240;
+        assert!(window.repaint_region(cx.entity_id()));
+    });
+    window.update(|window, _| {
+        let scene = window.rendered_scene();
+        assert!(scene.quads.len() >= *count);
+        assert!(scene.monochrome_sprites.len() > *count);
+        window.remove_window();
+    });
+    cx.run_until_idle();
+}
+
 gpui::bench_group!(
     name = benches;
     config = criterion::Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish
+    targets = paint_rectangles, scene_ordering, scene_finish, moving_overlay
 );
 gpui::bench_main!(benches);

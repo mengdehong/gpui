@@ -211,7 +211,14 @@ struct CachedTextureBindGroup {
     bind_group: wgpu::BindGroup,
 }
 
+struct BackgroundLayer {
+    identity: Rc<()>,
+    texture: wgpu::Texture,
+    clear_color: wgpu::Color,
+}
+
 struct WgpuRendererCore {
+    background: Option<BackgroundLayer>,
     resources: WgpuResources,
     output_encoding: u32,
     atlas: Arc<WgpuAtlas>,
@@ -226,8 +233,6 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -533,7 +538,8 @@ impl WgpuRenderer {
         }
 
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (surface_caps.usages & wgpu::TextureUsages::COPY_DST),
             format: formats.texture,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -1124,7 +1130,10 @@ impl WgpuRenderer {
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
-            core.is_bgr = is_bgr;
+            if core.is_bgr != is_bgr {
+                core.background = None;
+                core.is_bgr = is_bgr;
+            }
         }
     }
 
@@ -1429,7 +1438,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+            background: None,
             target_format,
             max_texture_size,
         }
@@ -1444,6 +1453,8 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        self.background = None;
+        self.target_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1492,11 +1503,59 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color, queries)
+        self.record_layers(scene, target_view, size, clear_color, queries)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
             })
+    }
+
+    fn record_layers(
+        &mut self,
+        scene: &Scene,
+        target_view: &wgpu::TextureView,
+        size: Size<DevicePixels>,
+        clear_color: wgpu::Color,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<()> {
+        let target = target_view.texture();
+        let Some((identity, base, foreground)) = scene.raster_layers(size).filter(|_| {
+            target.usage().contains(wgpu::TextureUsages::COPY_DST)
+                && target.format() == self.target_format
+        }) else {
+            self.background = None;
+            return self.record_frame(scene, target_view, size, clear_color, queries);
+        };
+        if !self.background.as_ref().is_some_and(|layer| {
+            Rc::ptr_eq(identity, &layer.identity)
+                && layer.texture.size() == target.size()
+                && layer.texture.format() == target.format()
+                && layer.clear_color == clear_color
+        }) {
+            self.background = None;
+            let texture = self
+                .resources
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("cached background"),
+                    size: target.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: target.format(),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.record_frame(base, &view, size, clear_color, None)?;
+            self.background = Some(BackgroundLayer {
+                identity: identity.clone(),
+                texture,
+                clear_color,
+            });
+        }
+        self.record_frame(foreground, target_view, size, clear_color, queries)
     }
 
     fn record_frame(
@@ -1562,6 +1621,16 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
+        let load = if let Some(layer) = &self.background {
+            encoder.copy_texture_to_texture(
+                layer.texture.as_image_copy(),
+                frame_view.texture().as_image_copy(),
+                layer.texture.size(),
+            );
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(clear_color)
+        };
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
@@ -1572,7 +1641,7 @@ impl WgpuRendererCore {
                     view: frame_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -2715,7 +2784,9 @@ impl WgpuHeadlessRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.core.target_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });

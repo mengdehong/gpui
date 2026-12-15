@@ -1,5 +1,6 @@
 use std::{
     ops::Range,
+    rc::Rc,
     slice,
     sync::{
         Arc,
@@ -107,8 +108,15 @@ impl RenderTargetKind {
     }
 }
 
+struct BackgroundLayer {
+    identity: Rc<()>,
+    texture: ID3D11Texture2D,
+    clear_color: [f32; 4],
+}
+
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
+    background: Option<BackgroundLayer>,
     target: RenderTargetKind,
     next_display_check: std::time::Instant,
     hdr_failed: bool,
@@ -285,6 +293,7 @@ impl D3D11Renderer {
 
         Ok(Self {
             target,
+            background: None,
             next_display_check: std::time::Instant::now(),
             hdr_failed: false,
             atlas,
@@ -336,7 +345,12 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(
+        &self,
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+        target: Option<&ID3D11RenderTargetView>,
+    ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -363,14 +377,22 @@ impl D3D11Renderer {
                 _pad: 0,
             }],
         )?;
+        let view = target
+            .or(resources.render_target_view.as_ref())
+            .context("missing render target view")?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
+            if let Some(layer) = &self.background {
+                device_context.OMSetRenderTargets(None, None);
+                device_context.CopyResource(
+                    resources
+                        .render_target
+                        .as_ref()
+                        .context("missing render target")?,
+                    &layer.texture,
+                );
+            } else {
+                device_context.ClearRenderTargetView(view, clear_color);
+            }
             device_context.ClearDepthStencilView(
                 resources
                     .depth_stencil_view
@@ -381,7 +403,7 @@ impl D3D11Renderer {
                 0,
             );
             device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
+                Some(&[Some(view.clone())]),
                 resources.depth_stencil_view.as_ref(),
             );
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
@@ -423,6 +445,7 @@ impl D3D11Renderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        self.background = None;
         let target = self.target;
 
         unsafe {
@@ -510,8 +533,51 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        let size = gpui::size(
+            DevicePixels(self.width as i32),
+            DevicePixels(self.height as i32),
+        );
+        let Some((identity, base, foreground)) = scene.raster_layers(size) else {
+            self.background = None;
+            return self.draw_scene(scene, clear_color, None);
+        };
+        if !self.background.as_ref().is_some_and(|layer| {
+            Rc::ptr_eq(identity, &layer.identity) && layer.clear_color == clear_color
+        }) {
+            self.background = None;
+            let devices = self.devices.as_ref().context("devices missing")?;
+            let format = if self.resources.as_ref().is_some_and(|r| r.hdr) {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            } else {
+                RENDER_TARGET_FORMAT
+            };
+            let Ok((texture, Some(view))) = create_render_target_and_its_view(
+                None,
+                &devices.device,
+                self.width,
+                self.height,
+                format,
+            ) else {
+                return self.draw_scene(scene, clear_color, None);
+            };
+            self.draw_scene(base, clear_color, Some(&view))?;
+            self.background = Some(BackgroundLayer {
+                identity: identity.clone(),
+                texture,
+                clear_color,
+            });
+        }
+        self.draw_scene(foreground, clear_color, None)
+    }
+
+    fn draw_scene(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        target: Option<&ID3D11RenderTargetView>,
+    ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
+        self.pre_draw(&clear_color, depth_scale, target)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -761,6 +827,7 @@ impl D3D11Renderer {
         {
             return Ok(());
         }
+        self.background = None;
         self.width = width;
         self.height = height;
 
@@ -1675,8 +1742,13 @@ fn create_resources(
     Option<ID3D11DepthStencilView>,
     D3D11_VIEWPORT,
 )> {
-    let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
+    let (render_target, render_target_view) = create_render_target_and_its_view(
+        swap_chain,
+        &devices.device,
+        width,
+        height,
+        RENDER_TARGET_FORMAT,
+    )?;
     let (depth_stencil_texture, depth_stencil_view) =
         create_depth_stencil_texture_and_view(&devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
@@ -1695,6 +1767,7 @@ fn create_render_target_and_its_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
     let render_target: ID3D11Texture2D = match swap_chain {
         Some(swap_chain) => unsafe { swap_chain.GetBuffer(0) }?,
@@ -1704,7 +1777,7 @@ fn create_render_target_and_its_view(
                 Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: RENDER_TARGET_FORMAT,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,

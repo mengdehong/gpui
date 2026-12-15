@@ -91,7 +91,11 @@ impl Window {
             return;
         }
         scene.finish();
-        if !self.next_frame.scene.insert_region(Rc::new(scene)) {
+        if !self
+            .next_frame
+            .scene
+            .insert_region(Rc::new(scene), mask.bounds.scale(self.scale_factor()))
+        {
             if animate {
                 self.request_animation_frame_while_inactive();
             }

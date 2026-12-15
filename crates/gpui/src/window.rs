@@ -3757,7 +3757,7 @@ impl Window {
 
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
     /// output and report batch counts without cloning it.
-    #[cfg(feature = "bench-support")]
+    #[cfg(any(feature = "test-support", feature = "bench-support"))]
     pub fn rendered_scene(&self) -> &Scene {
         &self.rendered_frame.scene
     }
@@ -6505,7 +6505,7 @@ impl Window {
             .scale(self.scale_factor());
         let opacity = self.element_opacity();
 
-        self.next_frame.scene.insert_primitive(PolychromeSprite {
+        let sprite = PolychromeSprite {
             order: 0,
             pad: 0,
             grayscale: grayscale.into(),
@@ -6514,7 +6514,12 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
-        });
+        };
+        if data.video_frame().is_some() {
+            self.next_frame.scene.insert_video_sprite(sprite);
+        } else {
+            self.next_frame.scene.insert_primitive(sprite);
+        }
         Ok(())
     }
 
@@ -6580,7 +6585,7 @@ impl Window {
             else {
                 return Ok(false);
             };
-            if !scene.has_atlas_tile(previous) {
+            if !scene.has_video_tile(previous) {
                 return Ok(false);
             }
             let next = self

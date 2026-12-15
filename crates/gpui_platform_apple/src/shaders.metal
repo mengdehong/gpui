@@ -5,6 +5,15 @@ using namespace metal;
 
 constant uint output_space [[function_constant(0)]];
 
+vertex float4 background_vertex(uint id [[vertex_id]]) {
+  return float4(id == 1 ? 3.0f : -1.0f, id == 2 ? 3.0f : -1.0f, 0.0f, 1.0f);
+}
+
+fragment float4 background_fragment(float4 point [[position]],
+                                    texture2d<float, access::read> layer [[texture(0)]]) {
+  return layer.read(uint2(point.xy));
+}
+
 float3 decode_srgb(float3 rgb) {
   return select(pow((rgb + 0.055f) / 1.055f, float3(2.4f)),
                 rgb / 12.92f, rgb <= 0.04045f);
