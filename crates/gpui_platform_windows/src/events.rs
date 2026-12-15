@@ -244,6 +244,7 @@ impl WindowsWindowInner {
             return Some(0);
         }
 
+        self.wake_vsync();
         let width = lparam.loword().max(1) as i32;
         let height = lparam.hiword().max(1) as i32;
         let new_size = size(DevicePixels(width), DevicePixels(height));
@@ -1383,7 +1384,10 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         self.report_visibility();
         if wparam.0 == 1 {
-            self.draw_window(handle, false);
+            self.wake_vsync();
+            if !self.state.showing_first_frame.get() {
+                self.draw_window(handle, false);
+            }
         }
         None
     }
@@ -1415,6 +1419,10 @@ impl WindowsWindowInner {
                     return;
                 }
                 this.state.last_visibility.set(Some(visibility));
+                #[cfg(feature = "d3d11")]
+                if !visibility.is_visible() {
+                    this.state.renderer.borrow_mut().release_cached_layer();
+                }
                 if let Some(mut callback) = this.state.callbacks.visibility_change.take() {
                     callback(visibility);
                     this.state.callbacks.visibility_change.set(Some(callback));
@@ -1494,7 +1502,7 @@ impl WindowsWindowInner {
     }
 
     #[inline]
-    fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
+    pub(crate) fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
         let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
             log::debug!("deferring re-entrant draw of window {handle:?}");
             if force_render {

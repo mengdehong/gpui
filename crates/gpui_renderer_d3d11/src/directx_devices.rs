@@ -1,6 +1,9 @@
+use super::directx_renderer::DirectXRenderPipelines;
 use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
@@ -41,9 +44,17 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pipelines: Arc<Mutex<Option<DirectXRenderPipelines>>>,
 }
 
 impl DirectXDevices {
+    pub(crate) fn take_pipelines(&self) -> Result<DirectXRenderPipelines> {
+        if let Some(pipelines) = self.pipelines.lock().take() {
+            return Ok(pipelines);
+        }
+        DirectXRenderPipelines::new(&self.device)
+    }
+
     pub(crate) fn new() -> Result<Self> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
@@ -63,7 +74,10 @@ impl DirectXDevices {
             _ => unreachable!(),
         }
 
+        let pipelines =
+            DirectXRenderPipelines::new(&device).context("Creating DirectX render pipelines")?;
         Ok(Self {
+            pipelines: Arc::new(Mutex::new(Some(pipelines))),
             adapter,
             dxgi_factory,
             device,

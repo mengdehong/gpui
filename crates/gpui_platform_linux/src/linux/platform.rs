@@ -112,6 +112,32 @@ pub(crate) struct LinuxCommon {
     pub(crate) after_runnable: Option<Rc<dyn Fn()>>,
 }
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) struct WindowGpu {
+    pub context: gpui_renderer_wgpu::GpuContext,
+    instance: RefCell<Option<Task<gpui_renderer_wgpu::wgpu::Instance>>>,
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+impl WindowGpu {
+    pub fn prepare(
+        executor: &BackgroundExecutor,
+        display: impl gpui_renderer_wgpu::wgpu::wgt::WgpuHasDisplayHandle,
+    ) -> Rc<Self> {
+        let instance = executor.spawn(async move {
+            gpui_renderer_wgpu::WgpuContext::instance(Some(Box::new(display)))
+        });
+        Rc::new(Self {
+            context: Default::default(),
+            instance: RefCell::new(Some(instance)),
+        })
+    }
+
+    pub fn take_instance(&self) -> Option<gpui_renderer_wgpu::wgpu::Instance> {
+        self.instance.take().map(gpui::block_on)
+    }
+}
+
 impl LinuxCommon {
     pub fn new(
         signal: LoopSignal,
@@ -123,16 +149,18 @@ impl LinuxCommon {
         let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
         let (power_sender, power_receiver) = calloop::channel::channel();
 
+        let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
+        let background_executor = BackgroundExecutor::new(dispatcher.clone());
+
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let text_system = Arc::new(crate::linux::CosmicTextSystem::new("IBM Plex Sans"));
+        let text_system = Arc::new(crate::linux::CosmicTextSystem::prepare(
+            "IBM Plex Sans",
+            &background_executor,
+        ));
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
         let text_system = Arc::new(gpui::NoopTextSystem::new());
 
         let callbacks = PlatformHandlers::default();
-
-        let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
-
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
 
         let common = LinuxCommon {
             background_executor,
@@ -803,10 +831,10 @@ impl Platform for LinuxPlatform {
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let window_bounds = options.window_bounds;
         let window = self.connection.borrow().open_window(handle, options)?;
-        match window_bounds {
-            gpui::WindowBounds::Maximized(_) => window.zoom(),
-            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
-            gpui::WindowBounds::Windowed(_) => {}
+        if matches!(*self.connection.borrow(), DisplayConnection::Headless(_))
+            && matches!(window_bounds, gpui::WindowBounds::Fullscreen(_))
+        {
+            window.toggle_fullscreen();
         }
         Ok(window)
     }

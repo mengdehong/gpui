@@ -47,8 +47,8 @@ use gpui::{
     popup::PopupOptions,
     px, size,
 };
-use gpui_util::ResultExt as _;
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_util::ResultExt as _;
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -266,6 +266,11 @@ impl WaylandSurfaceState {
             .get_xdg_surface(&surface, &globals.qh, surface.id());
 
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+        match params.window_bounds {
+            WindowBounds::Maximized(_) => toplevel.set_maximized(),
+            WindowBounds::Fullscreen(_) => toplevel.set_fullscreen(None),
+            WindowBounds::Windowed(_) => {}
+        }
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
         if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
@@ -620,7 +625,7 @@ impl WaylandWindowState {
         viewport: Option<wp_viewport::WpViewport>,
         client: WaylandClientStatePtr,
         globals: Globals,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        gpu_context: Rc<crate::linux::WindowGpu>,
         compositor_gpu: Option<CompositorGpuHint>,
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
@@ -632,6 +637,20 @@ impl WaylandWindowState {
                 .size
                 .map(|dimension| px(f32::from(dimension).max(1.0)));
         }
+        if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
+            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
+                xdg_state.toplevel.set_title(title.to_string());
+            }
+
+            if let Some(app_id) = options.app_id.as_ref() {
+                xdg_state.toplevel.set_app_id(app_id.clone());
+            }
+        }
+        surface.commit();
+        if let Some(backend) = surface.backend().upgrade() {
+            backend.flush().log_err();
+        }
+
         let renderer = {
             let raw_window = RawWindow {
                 window: surface.id().as_ptr().cast::<c_void>(),
@@ -651,18 +670,16 @@ impl WaylandWindowState {
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
             };
-            WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+            WgpuRenderer::new_with_instance(
+                gpu_context.context.clone(),
+                &raw_window,
+                config,
+                compositor_gpu,
+                gpu_context.take_instance(),
+            )?
         };
 
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
-                xdg_state.toplevel.set_title(title.to_string());
-            }
-
-            if let Some(app_id) = options.app_id.as_ref() {
-                xdg_state.toplevel.set_app_id(app_id.clone());
-            }
-
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size() as i32;
@@ -873,7 +890,7 @@ impl WaylandWindow {
     pub fn new(
         handle: AnyWindowHandle,
         globals: Globals,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        gpu_context: Rc<crate::linux::WindowGpu>,
         compositor_gpu: Option<CompositorGpuHint>,
         client: WaylandClientStatePtr,
         params: WindowParams,
@@ -920,9 +937,6 @@ impl WaylandWindow {
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
         });
-
-        // Kick things off
-        surface.commit();
 
         Ok((this, surface.id()))
     }
@@ -1032,6 +1046,11 @@ impl WaylandWindowStatePtr {
             let client = state.client.clone();
             drop(state);
             client.schedule_frame_retry(&surface_id);
+            return;
+        }
+
+        if state.pending_frame_callback.is_some() {
+            self.frame_loop.set(FrameLoop::AwaitingCallback);
             return;
         }
 
@@ -1660,6 +1679,20 @@ impl WaylandWindowStatePtr {
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
             self.callbacks.borrow_mut().input = Some(fun);
+            let click = matches!(&input, PlatformInput::MouseDown(event) if event.button == gpui::MouseButton::Left)
+                || matches!(&input, PlatformInput::MouseUp(event) if event.button == gpui::MouseButton::Left);
+            if click
+                && matches!(
+                    self.frame_loop.get(),
+                    FrameLoop::Scheduled | FrameLoop::AwaitingCallback
+                )
+                && self.state.borrow().visibility.is_visible()
+            {
+                self.frame(
+                    PlatformFrameSignal::capture(Instant::now),
+                    FrameRequestSource::LocalSchedule,
+                );
+            }
             if !result.propagate {
                 return;
             }
@@ -2044,6 +2077,7 @@ impl PlatformWindow for WaylandWindow {
         let state = client.borrow();
         state
             .gpu_context
+            .context
             .borrow()
             .as_ref()
             .is_some_and(|ctx| ctx.supports_dual_source_blending())

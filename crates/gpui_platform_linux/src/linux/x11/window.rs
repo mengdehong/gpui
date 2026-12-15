@@ -28,9 +28,7 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 
-use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
-};
+use std::{cell::RefCell, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc};
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
 
@@ -87,7 +85,7 @@ x11rb::atom_manager! {
 }
 
 fn query_render_extent(
-    xcb: &Rc<XCBConnection>,
+    xcb: &Arc<XCBConnection>,
     x_window: xproto::Window,
 ) -> anyhow::Result<Size<DevicePixels>> {
     let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
@@ -232,19 +230,18 @@ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
     set
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
+pub(super) struct XcbDisplay {
+    pub connection: Arc<XCBConnection>,
+    pub screen_id: usize,
+}
+
+#[derive(Debug, Clone)]
 struct RawWindow {
-    connection: *mut c_void,
-    screen_id: usize,
+    display: XcbDisplay,
     window_id: u32,
     visual_id: u32,
 }
-
-// Safety: The raw pointers in RawWindow point to X11 connection
-// which is valid for the window's lifetime. These are used only for
-// passing to wgpu which needs Send+Sync for surface creation.
-unsafe impl Send for RawWindow {}
-unsafe impl Sync for RawWindow {}
 
 #[derive(Default)]
 pub struct Callbacks {
@@ -322,7 +319,7 @@ pub(crate) struct X11WindowStatePtr {
     pub(super) frames: Rc<super::FrameClock>,
     pub state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
-    xcb: Rc<XCBConnection>,
+    xcb: Arc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
 }
 
@@ -339,7 +336,15 @@ impl rwh::HasWindowHandle for RawWindow {
 }
 impl rwh::HasDisplayHandle for RawWindow {
     fn display_handle(&self) -> Result<rwh::DisplayHandle<'_>, rwh::HandleError> {
-        let Some(non_zero) = NonNull::new(self.connection) else {
+        self.display.display_handle()
+    }
+}
+
+impl rwh::HasDisplayHandle for XcbDisplay {
+    fn display_handle(&self) -> Result<rwh::DisplayHandle<'_>, rwh::HandleError> {
+        let connection =
+            as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(&*self.connection);
+        let Some(non_zero) = NonNull::new(connection as *mut _) else {
             log::error!("Null RawWindow.connection when getting display handle.");
             return Err(rwh::HandleError::Unavailable);
         };
@@ -471,10 +476,10 @@ impl X11WindowState {
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        gpu_context: Rc<crate::linux::WindowGpu>,
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
-        xcb: &Rc<XCBConnection>,
+        xcb: &Arc<XCBConnection>,
         client_side_decorations_supported: bool,
         x_main_screen_index: usize,
         x_window: xproto::Window,
@@ -698,6 +703,27 @@ impl X11WindowState {
                 )?;
             }
 
+            let initial_state: &[u32] = match params.window_bounds {
+                WindowBounds::Maximized(_) => &[
+                    atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                    atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+                ],
+                WindowBounds::Fullscreen(_) => &[atoms._NET_WM_STATE_FULLSCREEN],
+                WindowBounds::Windowed(_) => &[],
+            };
+            if !initial_state.is_empty() {
+                check_reply(
+                    || "X11 setting initial window state failed.",
+                    xcb.change_property32(
+                        xproto::PropMode::APPEND,
+                        x_window,
+                        atoms._NET_WM_STATE,
+                        xproto::AtomEnum::ATOM,
+                        initial_state,
+                    ),
+                )?;
+            }
+
             check_reply(
                 || "X11 ChangeProperty32 setting protocols failed.",
                 xcb.change_property32(
@@ -772,10 +798,10 @@ impl X11WindowState {
 
             let mut renderer = {
                 let raw_window = RawWindow {
-                    connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                        xcb,
-                    ) as *mut _,
-                    screen_id: x_screen_index,
+                    display: XcbDisplay {
+                        connection: xcb.clone(),
+                        screen_id: x_screen_index,
+                    },
                     window_id: x_window,
                     visual_id: visual.id,
                 };
@@ -790,7 +816,13 @@ impl X11WindowState {
                     transparent: false,
                     preferred_present_mode: None,
                 };
-                WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+                WgpuRenderer::new_with_instance(
+                    gpu_context.context.clone(),
+                    &raw_window,
+                    config,
+                    compositor_gpu,
+                    gpu_context.take_instance(),
+                )?
             };
 
             renderer.set_subpixel_layout(is_bgr);
@@ -936,10 +968,10 @@ impl X11Window {
         frames: Rc<super::FrameClock>,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        gpu_context: Rc<crate::linux::WindowGpu>,
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
-        xcb: &Rc<XCBConnection>,
+        xcb: &Arc<XCBConnection>,
         client_side_decorations_supported: bool,
         x_main_screen_index: usize,
         x_window: xproto::Window,
@@ -1222,6 +1254,16 @@ impl X11WindowStatePtr {
                 std::mem::take(&mut self.state.borrow_mut().force_render_after_recovery);
             fun(request_frame_options);
             self.callbacks.borrow_mut().request_frame = Some(fun);
+        }
+    }
+
+    pub(super) fn draw_after_input(&self) {
+        if self.frames.take_pending_frame() {
+            self.refresh(RequestFrameOptions {
+                signal_at: gpui::PlatformFrameSignal::capture(std::time::Instant::now),
+                signal_source: gpui::FrameRequestSource::LocalSchedule,
+                ..Default::default()
+            });
         }
     }
 
@@ -1656,10 +1698,24 @@ impl PlatformWindow for X11Window {
     }
 
     fn map_window(&mut self) -> anyhow::Result<()> {
-        check_reply(
-            || "X11 MapWindow failed.",
-            self.0.xcb.map_window(self.0.x_window),
-        )?;
+        let window = self.0.clone();
+        let executor = window.state.borrow().executor.clone();
+        executor
+            .spawn(async move {
+                if window.state.borrow().renderer.is_none() {
+                    return;
+                }
+                if check_reply(
+                    || "X11 MapWindow failed.",
+                    window.xcb.map_window(window.x_window),
+                )
+                .log_err()
+                .is_none()
+                {
+                    window.close();
+                }
+            })
+            .detach();
         Ok(())
     }
 
@@ -1684,6 +1740,7 @@ impl PlatformWindow for X11Window {
                 let state = ref_cell.borrow();
                 state
                     .gpu_context
+                    .context
                     .borrow()
                     .as_ref()
                     .is_some_and(|ctx| ctx.supports_dual_source_blending())
@@ -1811,10 +1868,10 @@ impl PlatformWindow for X11Window {
 
         if renderer.device_lost() {
             let raw_window = RawWindow {
-                connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                    &*self.0.xcb,
-                ) as *mut _,
-                screen_id: inner.x_screen_index,
+                display: XcbDisplay {
+                    connection: self.0.xcb.clone(),
+                    screen_id: inner.x_screen_index,
+                },
                 window_id: self.0.x_window,
                 visual_id: inner.visual_id,
             };

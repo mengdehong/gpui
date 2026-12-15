@@ -23,6 +23,8 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+    #[cfg(target_os = "linux")]
+    pub(crate) initial_pipelines: Arc<std::sync::OnceLock<crate::wgpu_renderer::InitialPipelines>>,
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -323,6 +325,8 @@ impl WgpuContext {
             device: Arc::new(device),
             queue: Arc::new(queue),
             compositor_gpu,
+            #[cfg(target_os = "linux")]
+            initial_pipelines: Arc::default(),
             backend,
             dual_source_blending,
             color_texture_format,

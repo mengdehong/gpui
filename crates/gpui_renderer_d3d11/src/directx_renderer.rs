@@ -165,7 +165,7 @@ struct DirectXResources {
     viewport: D3D11_VIEWPORT,
 }
 
-struct DirectXRenderPipelines {
+pub(crate) struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
@@ -215,6 +215,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            ..
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -287,7 +288,8 @@ impl D3D11Renderer {
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = directx_devices
+            .take_pipelines()
             .context("Creating DirectX render pipelines")?;
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
@@ -478,7 +480,8 @@ impl D3D11Renderer {
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = directx_devices
+            .take_pipelines()
             .context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
@@ -1169,6 +1172,10 @@ impl D3D11Renderer {
     /// Resumes drawing after the scene has been rebuilt with the recovered device.
     pub fn mark_drawable(&mut self) {
         self.skip_draws = false;
+    }
+
+    pub fn release_cached_layer(&mut self) {
+        self.background = None;
     }
 }
 

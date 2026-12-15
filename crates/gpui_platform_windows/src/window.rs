@@ -92,6 +92,7 @@ pub struct WindowsWindowState {
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
+    pub(crate) showing_first_frame: Cell<bool>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
@@ -202,6 +203,7 @@ impl WindowsWindowState {
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             pending_show: Cell::new(None),
+            showing_first_frame: Cell::new(false),
             hwnd,
             draw_coordinator,
             direct_manipulation,
@@ -271,6 +273,12 @@ impl WindowsWindowState {
 }
 
 impl WindowsWindowInner {
+    pub(crate) fn wake_vsync(&self) {
+        if let Some(platform) = self.platform.upgrade() {
+            platform.wake_vsync();
+        }
+    }
+
     pub(crate) fn unregister(&self) {
         if let Some(platform) = self.platform.upgrade() {
             platform.unregister_window(self.hwnd);
@@ -403,9 +411,11 @@ impl WindowsWindowInner {
             });
             self.state.callbacks.request_frame.set(Some(request_frame));
         }
+        self.state.showing_first_frame.set(true);
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
+        self.state.showing_first_frame.set(false);
     }
 
     pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {

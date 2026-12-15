@@ -19,6 +19,7 @@ use std::{
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -61,6 +62,7 @@ use crate::linux::{
 };
 use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
 
+use crate::linux::WindowGpu;
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
@@ -68,7 +70,7 @@ use gpui::{
     RequestFrameOptions, ScrollDelta, ScrollSource, Size, TouchPhase, WindowButtonLayout,
     WindowParams, WindowVisibility, point, px,
 };
-use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
+use gpui_renderer_wgpu::CompositorGpuHint;
 
 /// Value for DeviceId parameters which selects all devices.
 pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
@@ -142,8 +144,26 @@ impl FrameClock {
 
     fn hide(&self) {
         self.interval.set(None);
+        self.cancel_timer();
+    }
+
+    fn cancel_timer(&self) -> bool {
         if let Some(token) = self.timer.take() {
             self.handle.remove(token);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn take_pending_frame(&self) -> bool {
+        if let Some(interval) = self.interval.get()
+            && self.cancel_timer()
+        {
+            self.next.set(Instant::now() + interval);
+            true
+        } else {
+            false
         }
     }
 
@@ -246,13 +266,13 @@ pub struct X11ClientState {
     pub(crate) current_count: usize,
     pub(crate) pinch_scale: f32,
 
-    pub(crate) gpu_context: GpuContext,
+    pub(crate) gpu_context: Rc<WindowGpu>,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
 
     pub(crate) scale_factor: f32,
 
     xkb_context: xkbc::Context,
-    pub(crate) xcb_connection: Rc<XCBConnection>,
+    pub(crate) xcb_connection: Arc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
     pub(crate) x_root_index: usize,
@@ -264,7 +284,7 @@ pub struct X11ClientState {
     last_key_release_stamp: Option<KeyEventStamp>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
-    pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
+    pub(crate) ximc: Option<X11rbClient<Arc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
@@ -419,6 +439,14 @@ impl X11Connection {
             std::ffi::CString::new(display).context("X display name contains a NUL byte")?;
         let (xcb_connection, x_root_index) = XCBConnection::connect(Some(&display_name))
             .with_context(|| format!("failed to connect to X server {display:?}"))?;
+        let xcb_connection = Arc::new(xcb_connection);
+        let gpu_context = WindowGpu::prepare(
+            &common.borrow().background_executor,
+            super::XcbDisplay {
+                connection: xcb_connection.clone(),
+                screen_id: x_root_index,
+            },
+        );
         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
@@ -526,9 +554,7 @@ impl X11Connection {
         let screen = &xcb_connection.setup().roots[x_root_index];
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
 
-        let xcb_connection = Rc::new(xcb_connection);
-
-        let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
+        let ximc = X11rbClient::init(Arc::clone(&xcb_connection), x_root_index, None).ok();
         let xim_handler = if ximc.is_some() {
             Some(XimHandler::new())
         } else {
@@ -555,7 +581,7 @@ impl X11Connection {
                 last_location: Point::new(px(0.0), px(0.0)),
                 current_count: 0,
                 pinch_scale: 1.0,
-                gpu_context: Rc::new(RefCell::new(None)),
+                gpu_context,
                 compositor_gpu,
                 scale_factor,
 
@@ -616,7 +642,7 @@ impl X11Client {
         let xcb_connection = self.0.borrow().xcb_connection.clone();
 
         // Safety: Safe if xcb::Connection always returns a valid fd
-        let fd = unsafe { FdWrapper::new(Rc::clone(&xcb_connection)) };
+        let fd = unsafe { FdWrapper::new(Arc::clone(&xcb_connection)) };
         let token = handle
             .insert_source(
                 Generic::new_with_error::<EventHandlerError>(
@@ -850,6 +876,7 @@ impl X11Client {
                         .then(|| window.window.clone())
                 });
                 if let Some(window) = window {
+                    window.frames.take_pending_frame();
                     window.refresh(RequestFrameOptions {
                         require_presentation: true,
                         force_render: false,
@@ -1331,6 +1358,9 @@ impl X11Client {
                             click_count: current_count,
                             first_mouse: false,
                         }));
+                        if button == MouseButton::Left {
+                            window.draw_after_input();
+                        }
                     }
                     Some(ButtonOrScroll::Scroll(direction)) => {
                         drop(state);
@@ -1379,6 +1409,9 @@ impl X11Client {
                             modifiers,
                             click_count,
                         }));
+                        if button == MouseButton::Left {
+                            window.draw_after_input();
+                        }
                     }
                     Some(ButtonOrScroll::Scroll(_)) => {}
                     None => {}
@@ -2012,7 +2045,7 @@ impl X11ClientState {
         self.ximc.is_some() && self.xim_handler.is_some()
     }
 
-    fn take_xim(&mut self) -> Option<(X11rbClient<Rc<XCBConnection>>, XimHandler)> {
+    fn take_xim(&mut self) -> Option<(X11rbClient<Arc<XCBConnection>>, XimHandler)> {
         let ximc = self
             .ximc
             .take()
@@ -2027,7 +2060,7 @@ impl X11ClientState {
         }
     }
 
-    fn restore_xim(&mut self, ximc: X11rbClient<Rc<XCBConnection>>, xim_handler: XimHandler) {
+    fn restore_xim(&mut self, ximc: X11rbClient<Arc<XCBConnection>>, xim_handler: XimHandler) {
         self.ximc = Some(ximc);
         self.xim_handler = Some(xim_handler);
     }
@@ -2902,6 +2935,19 @@ mod tests {
         events.dispatch(Duration::ZERO, &mut ()).unwrap();
         assert_eq!(draws.get(), 2);
         assert!(frames.timer.get().is_none());
+    }
+
+    #[test]
+    fn immediate_frame_consumes_only_visible_pending_work() {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let frames = FrameClock::new(events.handle(), |_| unreachable!());
+        frames.show(Duration::from_millis(16));
+        assert!(frames.take_pending_frame());
+        assert!(!frames.take_pending_frame());
+        events.dispatch(Duration::ZERO, &mut ()).unwrap();
+        frames.schedule();
+        frames.hide();
+        assert!(!frames.take_pending_frame());
     }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {

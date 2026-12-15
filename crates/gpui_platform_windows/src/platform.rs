@@ -60,6 +60,7 @@ pub struct WindowsPlatform {
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    prepared_graphics: RefCell<Option<Task<Result<GraphicsSession>>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
@@ -100,6 +101,7 @@ pub(crate) struct WindowsPlatformState {
     /// thread; see [`DrawCoordinator`].
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     graphics: RefCell<Option<GraphicsSession>>,
+    vsync_wake: RefCell<Option<std::sync::mpsc::SyncSender<()>>>,
     low_power_mode_enabled: Cell<bool>,
 }
 
@@ -131,6 +133,7 @@ impl WindowsPlatformState {
             cursor_visible: Arc::new(AtomicBool::new(true)),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
+            vsync_wake: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
             menus: RefCell::new(Vec::new()),
         }
@@ -184,6 +187,14 @@ impl Drop for PowerRequest {
 
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
+        Self::create(headless, false)
+    }
+
+    pub fn with_initial_window() -> Result<Self> {
+        Self::create(false, true)
+    }
+
+    fn create(headless: bool, prepare_graphics: bool) -> Result<Self> {
         anyhow::ensure!(
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
@@ -191,14 +202,6 @@ impl WindowsPlatform {
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
-        // A platform that can become windowed needs the real text system from the start: the app
-        // keeps the one it's created with.
-        let text_system: Arc<dyn PlatformTextSystem> = if !headless {
-            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?)
-        } else {
-            Arc::new(gpui::NoopTextSystem::new())
-        };
-
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -256,6 +259,18 @@ impl WindowsPlatform {
         let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
             .is_ok_and(|value| value == "true" || value == "1");
         let background_executor = BackgroundExecutor::new(dispatcher);
+        let prepared_graphics = prepare_graphics.then(|| {
+            background_executor
+                .spawn(async move { GraphicsSession::new(disable_direct_composition) })
+        });
+        // A platform that can become windowed needs the real text system from the start: the app
+        // keeps the one it's created with.
+        let text_system: Arc<dyn PlatformTextSystem> = if !headless {
+            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?)
+        } else {
+            Arc::new(gpui::NoopTextSystem::new())
+        };
+
         let foreground_executor = inner.foreground_executor.clone();
         let system_notifications = SystemNotificationState::new(background_executor.clone());
 
@@ -279,6 +294,7 @@ impl WindowsPlatform {
             raw_window_handles,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
+            prepared_graphics: RefCell::new(prepared_graphics),
             headless,
             icon,
             background_executor,
@@ -425,7 +441,10 @@ impl WindowsPlatform {
     }
 
     fn attach_gpu(&self) -> Result<()> {
-        let graphics = GraphicsSession::new(self.disable_direct_composition)?;
+        let graphics = match self.prepared_graphics.take() {
+            Some(prepared) => gpui::block_on(prepared)?,
+            None => GraphicsSession::new(self.disable_direct_composition)?,
+        };
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
         let device_monitor = graphics.device_monitor(move |recovered| {
@@ -460,6 +479,7 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            self.inner.state.vsync_wake.take();
         }
         self.inner.state.graphics.borrow_mut().take();
     }
@@ -467,6 +487,8 @@ impl WindowsPlatform {
     fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
         let stop = Arc::new(AtomicBool::new(false));
         *self.vsync_stop.borrow_mut() = Some(stop.clone());
+        let (wake, resume) = std::sync::mpsc::sync_channel(1);
+        self.inner.state.vsync_wake.replace(Some(wake));
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
 
@@ -488,6 +510,7 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
+                    let mut visible = false;
                     for hwnd in all_windows.read().iter() {
                         let presentable = is_window_presentable(hwnd.as_raw());
                         if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
@@ -510,11 +533,18 @@ impl WindowsPlatform {
                                 hwnd.frame_signal.take();
                             }
                         }
+                        if !presentable {
+                            continue;
+                        }
+                        visible = true;
                         unsafe {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
                                 .ok()
                                 .log_err();
                         }
+                    }
+                    if !visible {
+                        let _ = resume.recv_timeout(std::time::Duration::from_millis(250));
                     }
                 }
             })
@@ -620,6 +650,14 @@ impl Platform for WindowsPlatform {
                 if !self.inner.translate_accelerator(&msg) {
                     _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    if matches!(
+                        msg.message,
+                        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+                    ) && let Some(window) = self.window_from_hwnd(msg.hwnd)
+                        && window.visibility().is_visible()
+                    {
+                        window.draw_window(msg.hwnd, false);
+                    }
                 }
             }
         }
@@ -1172,6 +1210,12 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
+    pub(crate) fn wake_vsync(&self) {
+        if let Some(sender) = self.state.vsync_wake.borrow().as_ref() {
+            let _ = sender.try_send(());
+        }
+    }
+
     fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
         let state = WindowsPlatformState::new();
         let dispatcher = context
@@ -1498,6 +1542,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.inner.state.vsync_wake.take();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {

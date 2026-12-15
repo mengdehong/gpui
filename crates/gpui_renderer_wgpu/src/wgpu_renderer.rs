@@ -122,6 +122,14 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct InitialPipelines {
+    format: wgpu::TextureFormat,
+    layouts: WgpuBindGroupLayouts,
+    pipelines: WgpuPipelines,
+}
+
+#[derive(Clone)]
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
@@ -170,6 +178,7 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
 }
 
+#[derive(Clone)]
 struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
@@ -377,6 +386,20 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        Self::new_with_instance(gpu_context, window, config, compositor_gpu, None)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn new_with_instance<W>(
+        gpu_context: GpuContext,
+        window: &W,
+        config: WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        instance: Option<wgpu::Instance>,
+    ) -> anyhow::Result<Self>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
@@ -394,6 +417,7 @@ impl WgpuRenderer {
             .borrow()
             .as_ref()
             .map(|ctx| ctx.instance.clone())
+            .or(instance)
             .unwrap_or_else(|| WgpuContext::instance(Some(Box::new(window.clone()))));
 
         // Safety: The caller guarantees that the window handle is valid for the
@@ -1324,16 +1348,39 @@ impl WgpuRendererCore {
         let rendering_params = RenderingParameters::shared();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
-        let bind_group_layouts =
-            Self::create_bind_group_layouts(&device, uses_texture_instance_data);
-        let pipelines = Self::create_pipelines(
-            &device,
-            &bind_group_layouts,
-            target_format,
-            alpha_mode,
-            dual_source_blending,
-            uses_texture_instance_data,
-        );
+        let build = || {
+            let layouts = Self::create_bind_group_layouts(&device, uses_texture_instance_data);
+            let pipelines = Self::create_pipelines(
+                &device,
+                &layouts,
+                target_format,
+                alpha_mode,
+                dual_source_blending,
+                uses_texture_instance_data,
+            );
+            (layouts, pipelines)
+        };
+        #[cfg(target_os = "linux")]
+        let (bind_group_layouts, pipelines) = {
+            let cached = context.initial_pipelines.get_or_init(|| {
+                let (layouts, pipelines) = build();
+                InitialPipelines {
+                    format: target_format,
+                    layouts,
+                    pipelines,
+                }
+            });
+            if cached.format == target_format
+                && cached.pipelines.premultiplied_alpha
+                    == (alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied)
+            {
+                (cached.layouts.clone(), cached.pipelines.clone())
+            } else {
+                build()
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (bind_group_layouts, pipelines) = build();
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1454,6 +1501,12 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
         self.background = None;
+        if self.target_format == surface_format
+            && self.resources.pipelines.premultiplied_alpha
+                == (alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied)
+        {
+            return;
+        }
         self.target_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,

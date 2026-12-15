@@ -5595,6 +5595,7 @@ dependencies = [
  "cc",
  "downcast-rs",
  "log",
+ "raw-window-handle",
  "rustix",
  "scoped-tls",
  "smallvec",

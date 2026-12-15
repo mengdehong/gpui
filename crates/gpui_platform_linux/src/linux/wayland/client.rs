@@ -113,7 +113,7 @@ use gpui::{
     ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
     WindowParams, point, px, size,
 };
-use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
+use gpui_renderer_wgpu::CompositorGpuHint;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
@@ -365,7 +365,7 @@ pub struct Output {
 pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
     globals: Globals,
-    pub gpu_context: GpuContext,
+    pub gpu_context: Rc<crate::linux::WindowGpu>,
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     seat_global: u32,
@@ -1049,6 +1049,7 @@ impl WaylandConnection {
         };
         let conn =
             Connection::from_socket(stream).context("failed to connect to Wayland compositor")?;
+        let gpu_context = crate::linux::WindowGpu::prepare(&common.borrow().background_executor, conn.backend());
         let (globals, mut event_queue) = registry_queue_init::<WaylandClientStatePtr>(&conn)
             .context("failed to initialize Wayland registry")?;
         let qh = event_queue.handle();
@@ -1091,7 +1092,6 @@ impl WaylandConnection {
         })?;
 
         let compositor_gpu = detect_compositor_gpu();
-        let gpu_context = Rc::new(RefCell::new(None));
 
         let (frame_ping, frame_ping_source) =
             calloop::ping::make_ping().context("failed to create Wayland frame ping")?;
