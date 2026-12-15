@@ -3435,8 +3435,21 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
 
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
+            let draw_on_click = matches!(
+                &event,
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    ..
+                }) | PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    ..
+                })
+            );
             callback(event);
             window_state.lock().event_callback = Some(callback);
+            if draw_on_click {
+                draw_after_input(this);
+            }
         }
     }
 }

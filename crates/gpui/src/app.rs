@@ -1799,6 +1799,7 @@ impl App {
         self.update(|cx| {
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
+            let present_inline = options.show && cx.platform.opening_initial_window();
             match Window::new(handle.into(), options, cx) {
                 Ok(mut window) => {
                     cx.window_update_stack.push(WindowUpdateEntry {
@@ -1821,7 +1822,7 @@ impl App {
                     // where DispatchTree::root_node_id asserts on empty nodes
                     let clear = window.draw(cx);
                     clear.clear(cx);
-                    if cx.platform.opening_initial_window() {
+                    if present_inline {
                         window.present_if_needed();
                     }
 
@@ -4201,6 +4202,35 @@ mod test {
         });
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    fn hidden_initial_window_keeps_its_scene_for_the_first_display(cx: &mut TestAppContext) {
+        use futures::FutureExt;
+
+        cx.test_platform().opening_initial_window.set(true);
+        let first = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    show: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Empty),
+            )
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+        });
+        first
+            .update(cx, |_, window, _| {
+                assert!(window.has_drawn_frame_to_present())
+            })
+            .unwrap();
+        cx.test_window(first.into())
+            .simulate_frame_request(crate::RequestFrameOptions::default());
+        first
+            .update(cx, |_, window, _| assert!(!window.needs_present()))
+            .unwrap();
     }
 
     #[gpui::test]

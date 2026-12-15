@@ -179,7 +179,7 @@ unsafe fn build_classes() {
     }
 }
 
-pub struct MacPlatform(Mutex<MacPlatformState>, MainThreadMarker);
+pub struct MacPlatform(Rc<Mutex<MacPlatformState>>, MainThreadMarker);
 
 pub(crate) struct MacPlatformState {
     background_executor: BackgroundExecutor,
@@ -398,8 +398,23 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
     }
 }
 
-struct InitialWindow {
-    renderer: Option<Task<Result<renderer::PreparedRenderer>>>,
+enum InitialWindow {
+    Preparing(Task<Result<renderer::PreparedRenderer>>),
+    Ready(Option<Result<renderer::PreparedRenderer>>),
+}
+
+fn launch_when_ready(
+    mut preparation: Task<Result<renderer::PreparedRenderer>>,
+    executor: &ForegroundExecutor,
+    launch: impl FnOnce(Result<renderer::PreparedRenderer>) + 'static,
+) {
+    if let Some(result) = (&mut preparation).now_or_never() {
+        launch(result);
+    } else {
+        executor
+            .spawn(async move { launch(preparation.await) })
+            .detach();
+    }
 }
 
 impl MacPlatform {
@@ -408,9 +423,7 @@ impl MacPlatform {
         let renderer = platform
             .background_executor()
             .spawn(async { autoreleasepool(|_| renderer::PreparedRenderer::new()) });
-        platform.0.lock().initial_window = Some(InitialWindow {
-            renderer: Some(renderer),
-        });
+        platform.0.lock().initial_window = Some(InitialWindow::Preparing(renderer));
         platform
     }
 
@@ -465,7 +478,7 @@ impl MacPlatform {
             cursor_visible: Arc::new(AtomicBool::new(true)),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
         });
-        Self(state, marker)
+        Self(Rc::new(state), marker)
     }
 
     unsafe fn create_menu_bar(
@@ -716,15 +729,20 @@ impl Platform for MacPlatform {
                 .load_ptr::<*mut c_void>(&*app_delegate)
                 .write(self_ptr);
 
-            if self.opening_initial_window() {
-                let launch = self.0.lock().finish_launching.take();
+            let initial = self.0.lock().initial_window.take();
+            if let Some(InitialWindow::Preparing(preparation)) = initial {
+                let state = self.0.clone();
+                let launch = state.lock().finish_launching.take();
                 if let Some(launch) = launch {
-                    autoreleasepool(|_| {
-                        launch();
-                        let _: () = msg_send![class!(CATransaction), flush];
+                    launch_when_ready(preparation, &self.foreground_executor(), move |result| {
+                        state.lock().initial_window = Some(InitialWindow::Ready(Some(result)));
+                        autoreleasepool(|_| {
+                            launch();
+                            let _: () = msg_send![class!(CATransaction), flush];
+                        });
+                        state.lock().initial_window = None;
                     });
                 }
-                self.0.lock().initial_window = None;
             }
 
             autoreleasepool(|_| {
@@ -913,20 +931,22 @@ impl Platform for MacPlatform {
 
         let (cursor_visible, foreground_executor, background_executor, renderer_context, prepared) = {
             let mut guard = self.0.lock();
+            let prepared = match &mut guard.initial_window {
+                Some(InitialWindow::Preparing(_)) => {
+                    return Err(anyhow!("cannot open a window before application startup"));
+                }
+                Some(InitialWindow::Ready(renderer)) => renderer.take(),
+                None => None,
+            };
             (
                 guard.cursor_visible.clone(),
                 guard.foreground_executor.clone(),
                 guard.background_executor.clone(),
                 guard.renderer_context.clone(),
-                guard
-                    .initial_window
-                    .as_mut()
-                    .and_then(|initial| initial.renderer.take()),
+                prepared,
             )
         };
-        let prepared = prepared
-            .and_then(FutureExt::now_or_never)
-            .unwrap_or_else(renderer::PreparedRenderer::new)?;
+        let prepared = prepared.unwrap_or_else(renderer::PreparedRenderer::new)?;
         let renderer = prepared.create_renderer(renderer_context, false, options.use_display_p3);
 
         let is_fullscreen = matches!(options.window_bounds, gpui::WindowBounds::Fullscreen(_));
@@ -1853,4 +1873,44 @@ unsafe extern "C" {
     pub(super) static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
     pub(super) static kTISPropertyInputSourceType: CFStringRef;
     pub(super) static kTISTypeKeyboardInputMode: CFStringRef;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn ready_renderer_completes_launch_inline(cx: &mut gpui::TestAppContext) {
+        let launched = Rc::new(Cell::new(false));
+        let done = launched.clone();
+        launch_when_ready(
+            Task::ready(Err(anyhow!("device unavailable"))),
+            &cx.foreground_executor,
+            move |result| {
+                assert_eq!(result.err().unwrap().to_string(), "device unavailable");
+                done.set(true);
+            },
+        );
+        assert!(launched.get());
+    }
+
+    #[gpui::test]
+    fn pending_renderer_finishes_the_same_launch_without_blocking(cx: &mut gpui::TestAppContext) {
+        let (sender, receiver) = oneshot::channel();
+        let task = cx.background_executor.spawn(async move {
+            receiver.await.unwrap();
+            Err(anyhow!("pipeline unavailable"))
+        });
+        let launched = Rc::new(Cell::new(false));
+        let done = launched.clone();
+        launch_when_ready(task, &cx.foreground_executor, move |result| {
+            assert_eq!(result.err().unwrap().to_string(), "pipeline unavailable");
+            done.set(true);
+        });
+        cx.run_until_parked();
+        assert!(!launched.get());
+        sender.send(()).unwrap();
+        cx.run_until_parked();
+        assert!(launched.get());
+    }
 }
