@@ -319,6 +319,7 @@ impl X11WindowState {
 
 #[derive(Clone)]
 pub(crate) struct X11WindowStatePtr {
+    pub(super) frames: Rc<super::FrameClock>,
     pub state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
@@ -930,8 +931,9 @@ enum WmHintPropertyState {
 }
 
 impl X11Window {
-    pub fn new(
+    pub(super) fn new(
         handle: AnyWindowHandle,
+        frames: Rc<super::FrameClock>,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
         gpu_context: gpui_renderer_wgpu::GpuContext,
@@ -949,6 +951,7 @@ impl X11Window {
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
         let ptr = X11WindowStatePtr {
+            frames,
             state: Rc::new(RefCell::new(X11WindowState::new(
                 handle,
                 client,
@@ -1733,6 +1736,19 @@ impl PlatformWindow for X11Window {
 
     fn is_fullscreen(&self) -> bool {
         self.0.state.borrow().fullscreen
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frames = Rc::downgrade(&self.0.frames);
+        Some(Rc::new(move || {
+            if let Some(frames) = frames.upgrade() {
+                frames.schedule();
+            }
+        }))
+    }
+
+    fn schedule_frame(&self) {
+        self.0.frames.schedule();
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
