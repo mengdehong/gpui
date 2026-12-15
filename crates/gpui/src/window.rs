@@ -75,6 +75,8 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod native_view;
 mod prompts;
+mod region;
+use region::PaintRegion;
 
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
@@ -1079,6 +1081,7 @@ pub(crate) struct Frame {
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
+    regions: Vec<PaintRegion>,
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
@@ -1110,6 +1113,7 @@ pub(crate) struct PrepaintStateIndex {
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
+    regions_index: usize,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
@@ -1121,7 +1125,64 @@ pub(crate) struct PaintIndex {
     painted_images_index: usize,
 }
 
+impl PrepaintStateIndex {
+    fn rebase(&mut self, old: &Self, new: &Self) {
+        self.hitboxes_index = new.hitboxes_index + (self.hitboxes_index - old.hitboxes_index);
+        self.tooltips_index = new.tooltips_index + (self.tooltips_index - old.tooltips_index);
+        self.deferred_draws_index =
+            new.deferred_draws_index + (self.deferred_draws_index - old.deferred_draws_index);
+        self.dispatch_tree_index =
+            new.dispatch_tree_index + (self.dispatch_tree_index - old.dispatch_tree_index);
+        self.accessed_element_states_index = new.accessed_element_states_index
+            + (self.accessed_element_states_index - old.accessed_element_states_index);
+        self.line_layout_index
+            .rebase(&old.line_layout_index, &new.line_layout_index);
+    }
+}
+
+impl PaintIndex {
+    fn rebase(&mut self, old: &Self, new: &Self) {
+        self.scene_index = new.scene_index + (self.scene_index - old.scene_index);
+        self.regions_index = new.regions_index + (self.regions_index - old.regions_index);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.debug_bounds_index =
+                new.debug_bounds_index + (self.debug_bounds_index - old.debug_bounds_index);
+        }
+        self.mouse_listeners_index =
+            new.mouse_listeners_index + (self.mouse_listeners_index - old.mouse_listeners_index);
+        self.input_handlers_index =
+            new.input_handlers_index + (self.input_handlers_index - old.input_handlers_index);
+        self.cursor_styles_index =
+            new.cursor_styles_index + (self.cursor_styles_index - old.cursor_styles_index);
+        self.accessed_element_states_index = new.accessed_element_states_index
+            + (self.accessed_element_states_index - old.accessed_element_states_index);
+        self.tab_handle_index =
+            new.tab_handle_index + (self.tab_handle_index - old.tab_handle_index);
+        self.line_layout_index
+            .rebase(&old.line_layout_index, &new.line_layout_index);
+        self.painted_images_index =
+            new.painted_images_index + (self.painted_images_index - old.painted_images_index);
+    }
+}
+
 impl Frame {
+    fn rebase_views(
+        &mut self,
+        range: Range<usize>,
+        mut rebase: impl FnMut(&mut crate::view::ViewElementState),
+    ) {
+        use crate::view::ViewElementState;
+        for key in &self.accessed_element_states[range] {
+            if key.1 == TypeId::of::<ViewElementState>()
+                && let Some(state) = self.element_states.get_mut(key)
+                && let Some(Some(state)) = state.inner.downcast_mut::<Option<ViewElementState>>()
+            {
+                rebase(state);
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         self.debug_bounds.insert(selector.clone(), bounds);
@@ -1137,6 +1198,7 @@ impl Frame {
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
+            regions: Vec::new(),
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
@@ -1165,6 +1227,7 @@ impl Frame {
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        self.regions.clear();
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
@@ -1598,6 +1661,9 @@ pub struct Window {
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
+    dirty_regions: FxHashSet<EntityId>,
+    region_text: Option<Rc<WindowTextSystem>>,
+    painting_region: bool,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: u64,
@@ -1606,6 +1672,7 @@ pub struct Window {
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     frame_time: Instant,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    pub(crate) notified_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2836,6 +2903,9 @@ impl Window {
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            dirty_regions: FxHashSet::default(),
+            region_text: None,
+            painting_region: false,
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
@@ -2845,6 +2915,7 @@ impl Window {
             tooltip_bounds: None,
             frame_time: Instant::now(),
             dirty_views: FxHashSet::default(),
+            notified_views: FxHashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -2942,6 +3013,17 @@ impl ContentMask<Pixels> {
 }
 
 impl Window {
+    pub(crate) fn invalidate_style(&mut self, view: EntityId) {
+        self.mark_view_dirty(view);
+        if !self.invalidator.is_dirty() {
+            self.invalidator.set_dirty(
+                true,
+                #[cfg(feature = "profiler")]
+                || self.window_profiler.now(),
+            );
+        }
+    }
+
     fn mark_view_dirty(&mut self, view_id: EntityId) {
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty.
@@ -4331,7 +4413,7 @@ impl Window {
             self.refresh();
         }
         self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
-        self.invalidate_entities();
+        let invalidated = self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(
@@ -4341,6 +4423,35 @@ impl Window {
         );
         self.requested_autoscroll = None;
 
+        if invalidated || !self.dirty_views.is_empty() || !self.draw_regions(cx) {
+            let mut dirty = mem::take(&mut self.dirty_regions);
+            for view in dirty.drain() {
+                self.mark_view_dirty(view);
+            }
+            self.dirty_regions = dirty;
+            self.draw_frame(cx);
+        } else {
+            self.dirty_regions.clear();
+        }
+        self.rendered_frame.scene.retain_video_geometry();
+        self.pending_presentation.set(Some(Presentation::Scene));
+
+        #[cfg(feature = "profiler")]
+        {
+            self.window_profiler
+                .set_refresh_interval(self.refresh_interval(cx));
+            let draw_duration = self
+                .window_profiler
+                .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
+            self.debug_frame_overlay.record_frame(draw_duration);
+        }
+
+        // Exit the scope to obtain the arena-clear token this draw owes; the
+        // scope's teardown itself happens in `ElementArenaScope::drop`.
+        arena_scope.exit(&cx.element_arena)
+    }
+
+    fn draw_frame(&mut self, cx: &mut App) {
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
         // cached paint_range indices in reuse_paint find the handler at the
@@ -4390,6 +4501,7 @@ impl Window {
             }
         }
         self.dirty_views.clear();
+        self.notified_views.clear();
         self.next_frame.window_active = self.active.get();
 
         // Register requested input handler with the platform window.
@@ -4485,21 +4597,6 @@ impl Window {
         if self.focus != focus_before_listeners {
             self.refresh();
         }
-        self.pending_presentation.set(Some(Presentation::Scene));
-
-        #[cfg(feature = "profiler")]
-        {
-            self.window_profiler
-                .set_refresh_interval(self.refresh_interval(cx));
-            let draw_duration = self
-                .window_profiler
-                .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
-            self.debug_frame_overlay.record_frame(draw_duration);
-        }
-
-        // Exit the scope to obtain the arena-clear token this draw owes; the
-        // scope's teardown itself happens in `ElementArenaScope::drop`.
-        arena_scope.exit(&cx.element_arena)
     }
 
     fn record_entities_accessed(&mut self, cx: &mut App) {
@@ -4514,12 +4611,14 @@ impl Window {
         cx.entities.restore_accessed(entities);
     }
 
-    fn invalidate_entities(&mut self) {
-        let mut views = self.invalidator.take_views();
-        for entity in views.drain() {
-            self.mark_view_dirty(entity);
+    fn invalidate_entities(&mut self) -> bool {
+        let views = self.invalidator.take_views();
+        for entity in &views {
+            self.mark_view_dirty(*entity);
         }
-        self.invalidator.replace_views(views);
+        self.invalidator
+            .replace_views(mem::replace(&mut self.notified_views, views));
+        !self.notified_views.is_empty()
     }
 
     pub(crate) fn needs_present(&self) -> bool {
@@ -4962,6 +5061,14 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        let start = self.prepaint_index();
+        self.rendered_frame.rebase_views(
+            range.start.accessed_element_states_index..range.end.accessed_element_states_index,
+            |state| {
+                state.prepaint_range.start.rebase(&range.start, &start);
+                state.prepaint_range.end.rebase(&range.start, &start);
+            },
+        );
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -5017,6 +5124,7 @@ impl Window {
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
+            regions_index: self.next_frame.regions.len(),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
@@ -5030,6 +5138,15 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        let start = self.paint_index();
+        self.rendered_frame.rebase_views(
+            range.start.accessed_element_states_index..range.end.accessed_element_states_index,
+            |state| {
+                state.paint_range.start.rebase(&range.start, &start);
+                state.paint_range.end.rebase(&range.start, &start);
+            },
+        );
+        self.reuse_regions(&range);
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -12236,6 +12353,227 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn region_replacement_survives_cache_replay_and_preserves_layers(cx: &mut TestAppContext) {
+        struct Layer {
+            count: usize,
+            renders: usize,
+        }
+
+        impl Render for Layer {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let layer = cx.weak_entity();
+                div()
+                    .size_full()
+                    .bg(crate::red())
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, cx| {
+                                window.paint_region(bounds, cx, move |window, cx| {
+                                    let layer = layer.upgrade().unwrap();
+                                    for _ in 0..layer.read(cx).count {
+                                        window.paint_quad(crate::fill(bounds, crate::blue()));
+                                    }
+                                    false
+                                });
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .child(div().absolute().inset_0().bg(crate::green()))
+            }
+        }
+
+        struct Root(Entity<Layer>, bool);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .opacity(0.5)
+                    .when(self.1, |root| {
+                        root.child(div().absolute().size(px(10.)).bg(crate::black()))
+                    })
+                    .child(
+                        self.0
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(60.))),
+                    )
+            }
+        }
+
+        let layer = cx.new(|_| Layer {
+            count: 1,
+            renders: 0,
+        });
+        let (root, cx) = cx.add_window_view(|_, _| Root(layer.clone(), false));
+        for count in [3, 0, 2] {
+            cx.update(|window, cx| {
+                layer.update(cx, |layer, _| layer.count = count);
+                assert!(window.repaint_region(layer.entity_id()));
+                assert!(window.repaint_region(layer.entity_id()));
+            });
+            cx.update(|window, cx| {
+                let start = usize::from(root.read(cx).1);
+                let quads = &window.rendered_frame.scene.quads[start..];
+                assert_eq!(quads.len(), count + 2);
+                assert_eq!(quads[0].background.solid, crate::red().opacity(0.5));
+                assert_eq!(
+                    quads[count + 1].background.solid,
+                    crate::green().opacity(0.5)
+                );
+                for quad in &quads[1..=count] {
+                    assert_eq!(quad.background.solid, crate::blue().opacity(0.5));
+                }
+                assert_eq!(window.simulate_next_frame(cx), 0);
+                assert_eq!(layer.read(cx).renders, 1);
+                root.update(cx, |root, cx| {
+                    root.1 = !root.1;
+                    cx.notify();
+                });
+            });
+            cx.update(|window, cx| {
+                assert_eq!(
+                    window.rendered_frame.scene.quads.len(),
+                    count + 2 + usize::from(root.read(cx).1)
+                );
+                assert_eq!(layer.read(cx).renders, 1);
+            });
+        }
+        cx.update(|window, _| {
+            assert!(window.repaint_region(layer.entity_id()));
+            window.refresh();
+        });
+        cx.update(|_, cx| assert_eq!(layer.read(cx).renders, 2));
+    }
+
+    #[gpui::test]
+    fn cached_elements_refresh_only_the_hovered_or_notified_child(cx: &mut TestAppContext) {
+        struct Page {
+            changes: [Entity<u32>; 2],
+            paints: Rc<std::cell::Cell<[usize; 2]>>,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .children(self.changes.iter().enumerate().map(|(i, model)| {
+                        let paints = self.paints.clone();
+                        let model = model.clone();
+                        window.cached_element(
+                            ("tile", i),
+                            crate::StyleRefinement::default().size(px(40.)),
+                            cx,
+                            move |_, cx| {
+                                let mut counts = paints.get();
+                                counts[i] += 1;
+                                paints.set(counts);
+                                div()
+                                    .id("target")
+                                    .size_full()
+                                    .bg(crate::rgb(*model.read(cx)))
+                                    .hover(|style| style.bg(crate::red()))
+                            },
+                        )
+                    }))
+            }
+        }
+
+        let paints = Rc::new(std::cell::Cell::new([0, 0]));
+        let first = cx.new(|_| 0);
+        let second = cx.new(|_| 0);
+        let (_, cx) = cx.add_window_view(|_, _| Page {
+            changes: [first, second.clone()],
+            paints: paints.clone(),
+        });
+        cx.update(|window, cx| window.simulate_mouse_move(point(px(200.), px(200.)), cx));
+        let [a, b] = paints.get();
+        cx.update(|_, cx| {
+            second.update(cx, |model, cx| {
+                *model = 0xff;
+                cx.notify();
+            })
+        });
+        assert_eq!(paints.get(), [a, b + 1]);
+        cx.update(|window, cx| window.simulate_mouse_move(point(px(12.), px(12.)), cx));
+        assert_eq!(paints.get(), [a + 1, b + 1]);
+    }
+
+    #[gpui::test]
+    fn nested_cache_keeps_clean_siblings_after_a_parent_replay(cx: &mut TestAppContext) {
+        struct Tile(u32, usize);
+
+        impl Render for Tile {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.1 += 1;
+                div().size_full().bg(crate::rgb(self.0)).child("row")
+            }
+        }
+
+        struct Panel([Entity<Tile>; 2]);
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().children(self.0.iter().map(|tile| {
+                    tile.clone()
+                        .cached(crate::StyleRefinement::default().size(px(40.)))
+                }))
+            }
+        }
+
+        struct Page(Entity<Panel>, bool);
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .when(self.1, |page| {
+                        page.child(
+                            div()
+                                .id("prefix")
+                                .absolute()
+                                .size(px(50.))
+                                .bg(crate::rgb(0xff0000))
+                                .child("prefix"),
+                        )
+                    })
+                    .child(
+                        self.0
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(120.))),
+                    )
+            }
+        }
+
+        let a = cx.new(|_| Tile(0x00ff00, 0));
+        let b = cx.new(|_| Tile(0x0000ff, 0));
+        let panel = cx.new(|_| Panel([a.clone(), b.clone()]));
+        let (page, cx) = cx.add_window_view(|_, _| Page(panel, false));
+        cx.update(|_, cx| {
+            page.update(cx, |page, cx| {
+                page.1 = true;
+                cx.notify();
+            })
+        });
+        cx.update(|_, cx| {
+            a.update(cx, |tile, cx| {
+                tile.0 = 0xffffff;
+                cx.notify();
+            })
+        });
+        cx.update(|window, cx| {
+            assert_eq!(a.read(cx).1, 2);
+            assert_eq!(b.read(cx).1, 1);
+            let quads = &window.rendered_frame.scene.quads;
+            assert_eq!(quads.len(), 3);
+            assert_eq!(quads[2].background.solid, crate::rgb(0x0000ff).into());
+        });
     }
 
     #[gpui::test]

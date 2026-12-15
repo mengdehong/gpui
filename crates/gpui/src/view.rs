@@ -1,7 +1,7 @@
 use crate::{
-    AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
-    Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
+    AnyElement, AnyEntity, AnyWeakEntity, App, AppContext, AvailableSpace, Bounds, ContentMask,
+    Context, Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
     StyleRefinement, TextStyle, WeakEntity,
 };
 use crate::{Empty, Window};
@@ -312,9 +312,10 @@ impl<V: View> ViewElement<V> {
     }
 }
 
-struct ViewElementState {
-    prepaint_range: Range<PrepaintStateIndex>,
-    paint_range: Range<PaintIndex>,
+pub(crate) struct ViewElementState {
+    pub(crate) prepaint_range: Range<PrepaintStateIndex>,
+    pub(crate) paint_range: Range<PaintIndex>,
+    refresh_children: bool,
     cache_key: ViewElementCacheKey,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
@@ -322,6 +323,8 @@ struct ViewElementState {
 }
 
 struct ViewElementCacheKey {
+    scope: crate::RenderScope,
+    scale: f32,
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
@@ -334,13 +337,17 @@ impl ViewElementCacheKey {
     /// using its cache.
     fn matches(&self, other: &Self) -> bool {
         let Self {
+            scope,
+            scale,
             bounds,
             content_mask,
             text_style,
             rem_size,
             opacity,
         } = self;
-        *bounds == other.bounds
+        scope.same_globals(&other.scope)
+            && *scale == other.scale
+            && *bounds == other.bounds
             && *content_mask == other.content_mask
             && *text_style == other.text_style
             && *rem_size == other.rem_size
@@ -486,6 +493,54 @@ impl<V: View> Element for ViewElement<V> {
     }
 }
 
+struct CachedElement<F> {
+    identity: Entity<EmptyView>,
+    owner: EntityId,
+    build: F,
+}
+
+impl<F, E> View for CachedElement<F>
+where
+    F: FnOnce(&mut Window, &mut App) -> E + 'static,
+    E: IntoElement,
+{
+    fn entity_id(&self) -> Option<EntityId> {
+        Some(self.identity.entity_id())
+    }
+
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.identity.read(cx);
+        cx.entities.extend_accessed([self.owner]);
+        (self.build)(window, cx)
+    }
+}
+
+impl Window {
+    #[expect(missing_docs)]
+    pub fn cached_element<E: IntoElement>(
+        &mut self,
+        id: impl Into<ElementId>,
+        style: StyleRefinement,
+        cx: &mut App,
+        build: impl FnOnce(&mut Window, &mut App) -> E + 'static,
+    ) -> AnyElement {
+        let owner = self.current_view();
+        let identity = self.with_global_id(id.into(), |id, window| {
+            window.with_element_state(id, |identity: Option<Entity<EmptyView>>, _| {
+                let identity = identity.unwrap_or_else(|| cx.new(|_| EmptyView));
+                (identity.clone(), identity)
+            })
+        });
+        ViewElement::new(CachedElement {
+            identity,
+            owner,
+            build,
+        })
+        .cached(style)
+        .into_any_element()
+    }
+}
+
 /// A view that renders nothing
 pub struct EmptyView;
 
@@ -556,6 +611,8 @@ fn prepaint_view(
             global_id.unwrap(),
             |element_state, window| {
                 let cache_key = ViewElementCacheKey {
+                    scope: window.render_scope.clone(),
+                    scale: window.scale_factor(),
                     bounds,
                     content_mask: window.content_mask(),
                     text_style: window.text_style(),
@@ -563,10 +620,18 @@ fn prepaint_view(
                     opacity: window.element_opacity(),
                 };
 
+                let refresh_children = window.refreshing
+                    || window.is_a11y_active()
+                    || window.notified_views.contains(&entity_id)
+                    || element_state
+                        .as_ref()
+                        .is_none_or(|state| !state.cache_key.matches(&cache_key));
                 if let Some(mut element_state) = element_state
-                    && element_state.cache_key.matches(&cache_key)
+                    && !refresh_children
                     && !window.dirty_views.contains(&entity_id)
-                    && !window.refreshing
+                    && element_state
+                        .accessed_entities
+                        .is_disjoint(&window.notified_views)
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
@@ -578,7 +643,7 @@ fn prepaint_view(
                     return (None, element_state);
                 }
 
-                let refreshing = mem::replace(&mut window.refreshing, true);
+                let refreshing = mem::replace(&mut window.refreshing, refresh_children);
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
@@ -593,6 +658,7 @@ fn prepaint_view(
                 (
                     Some(element),
                     ViewElementState {
+                        refresh_children,
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
@@ -643,7 +709,8 @@ fn paint_view(
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
                     if let Some(element) = element {
-                        let refreshing = mem::replace(&mut window.refreshing, true);
+                        let refreshing =
+                            mem::replace(&mut window.refreshing, element_state.refresh_children);
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
                         element_state.accessed_entities.extend(accessed_entities);

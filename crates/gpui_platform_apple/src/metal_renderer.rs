@@ -44,7 +44,7 @@ use video_frame::macos::{HDR_LUT_EDGE, HdrToSdr, Planes, Primaries, Transfer, Yu
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, rc::Rc, slice, sync::Arc};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -138,7 +138,35 @@ pub fn has_hdr_video(scene: &Scene) -> bool {
     })
 }
 
+struct VideoGeometry {
+    identity: Rc<()>,
+    bindings: InstanceBindings,
+    batches: Vec<PrimitiveBatch>,
+    buffer: Arc<Mutex<InstanceBuffer>>,
+}
+
+enum FrameBuffer {
+    Owned(InstanceBuffer),
+    Shared(Arc<Mutex<InstanceBuffer>>),
+}
+
+impl FrameBuffer {
+    fn release(self, pool: &Mutex<InstanceBufferPool>) {
+        let buffer = match self {
+            Self::Owned(buffer) => buffer,
+            Self::Shared(buffer) => {
+                let Some(buffer) = Arc::into_inner(buffer) else {
+                    return;
+                };
+                buffer.into_inner()
+            }
+        };
+        pool.lock().release(buffer);
+    }
+}
+
 pub struct MetalRenderer {
+    video_geometry: Option<VideoGeometry>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
@@ -522,6 +550,7 @@ impl PreparedRenderer {
             supports_shared_storage,
         ));
         MetalRenderer {
+            video_geometry: None,
             device: self.device,
             layer,
             presents_with_transaction: false,
@@ -749,31 +778,72 @@ impl MetalRenderer {
                 self.surface_sizes.extend(sizes);
             }
         }
-        let mut writer = InstanceBufferWriter::new(
-            &self.device,
-            &self.instance_buffer_pool,
-            self.is_unified_memory,
-        )?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
-            format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
-                scene.paths.len(),
-                scene.shadows.len(),
-                scene.quads.len(),
-                scene.underlines.len(),
-                scene.monochrome_sprites.len(),
-                scene.polychrome_sprites.len(),
-                scene.surfaces.len(),
-            )
-        })?;
+        let identity = scene.video_geometry();
+        let mut geometry = self.video_geometry.take();
+        if let Some(old) =
+            geometry.take_if(|old| identity.is_none_or(|id| !Rc::ptr_eq(id, &old.identity)))
+        {
+            FrameBuffer::Shared(old.buffer).release(&self.instance_buffer_pool);
+        }
         let mut surface_textures = Vec::new();
-        let command_buffer = self.draw_primitives_to_texture(
-            scene,
-            &instance_bindings,
-            texture,
-            viewport_size,
-            &mut surface_textures,
-        )?;
+        let (command_buffer, buffer) = if let Some(geometry) = geometry {
+            let command = self.draw_primitives_to_texture(
+                scene,
+                &geometry.bindings,
+                geometry.batches.iter().cloned(),
+                texture,
+                viewport_size,
+                &mut surface_textures,
+            )?;
+            let buffer = FrameBuffer::Shared(geometry.buffer.clone());
+            self.video_geometry = Some(geometry);
+            (command, buffer)
+        } else {
+            let mut writer = InstanceBufferWriter::new(
+                &self.device,
+                &self.instance_buffer_pool,
+                self.is_unified_memory,
+            )?;
+            let bindings = write_instances(scene, &mut writer).with_context(|| {
+                format!(
+                    "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                    scene.paths.len(),
+                    scene.shadows.len(),
+                    scene.quads.len(),
+                    scene.underlines.len(),
+                    scene.monochrome_sprites.len(),
+                    scene.polychrome_sprites.len(),
+                    scene.surfaces.len(),
+                )
+            })?;
+            let mut batches = Vec::new();
+            let command = self.draw_primitives_to_texture(
+                scene,
+                &bindings,
+                scene.batches().inspect(|batch| {
+                    if identity.is_some() {
+                        batches.push(batch.clone());
+                    }
+                }),
+                texture,
+                viewport_size,
+                &mut surface_textures,
+            )?;
+            let buffer = writer.finish();
+            let buffer = if let Some(identity) = identity {
+                let buffer = Arc::new(Mutex::new(buffer));
+                self.video_geometry = Some(VideoGeometry {
+                    identity: identity.clone(),
+                    bindings,
+                    batches,
+                    buffer: buffer.clone(),
+                });
+                FrameBuffer::Shared(buffer)
+            } else {
+                FrameBuffer::Owned(buffer)
+            };
+            (command, buffer)
+        };
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         #[cfg(target_os = "macos")]
@@ -785,7 +855,7 @@ impl MetalRenderer {
                 .collect::<Vec<_>>(),
         );
         let atlas_frame = self.sprite_atlas.begin_frame();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        let frame_resources = Cell::new(Some((buffer, surface_textures, atlas_frame)));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 #[cfg(target_os = "macos")]
@@ -794,7 +864,7 @@ impl MetalRenderer {
                     frame_resources.take()
                 {
                     drop(atlas_frame);
-                    instance_buffer_pool.lock().release(instance_buffer);
+                    instance_buffer.release(&instance_buffer_pool);
                 }
             },
         );
@@ -952,6 +1022,7 @@ impl MetalRenderer {
         &mut self,
         scene: &Scene,
         instance_bindings: &InstanceBindings,
+        batches: impl Iterator<Item = PrimitiveBatch>,
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
@@ -996,7 +1067,7 @@ impl MetalRenderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
+        for batch in batches {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {

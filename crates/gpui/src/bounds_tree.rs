@@ -77,6 +77,7 @@ fn heuristic_center(min: i32, max: i32) -> f32 {
 /// maximum key exactly, though its bounds may be looser.
 #[derive(Debug, Default)]
 pub(crate) struct BoundsTree {
+    order_offset: u32,
     /// From largest to smallest bounds.
     tiers: [PageTree; TIER_COUNT],
     /// The union of every stored bounds.
@@ -741,9 +742,18 @@ impl BoundsTree {
             tier.clear();
         }
         self.scene_bounds = None;
+        self.order_offset = 0;
         self.max_leaf = None;
         self.insert_path.clear();
         self.search_stack.clear();
+    }
+
+    pub(crate) fn reserve_orders(&mut self, count: u32) -> Option<std::ops::Range<u32>> {
+        let first = self.order_offset + self.max_leaf.map_or(0, |(_, key)| key.ordering()) + 1;
+        let end = first.checked_add(count).filter(|end| *end < u32::MAX / 2)?;
+        self.clear();
+        self.order_offset = end - 1;
+        Some(first..end)
     }
 
     /// Inserts bounds of the given kind into the tree and returns its assigned
@@ -778,7 +788,7 @@ impl BoundsTree {
             && key <= max_key
             && self.winner_contains(winner, &new_bounds)
         {
-            return ordering;
+            return self.order_offset + ordering;
         }
 
         let is_new_max = match &self.max_leaf {
@@ -796,7 +806,7 @@ impl BoundsTree {
         let tier = Self::tier_for(&new_bounds, &scene_bounds);
         self.tiers[tier].insert(new_bounds, key, &mut self.insert_path);
 
-        ordering
+        self.order_offset + ordering
     }
 
     fn tier_for(bounds: &NodeBounds, scene_bounds: &NodeBounds) -> usize {

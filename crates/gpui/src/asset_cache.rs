@@ -337,6 +337,66 @@ mod tests {
         assert_eq!(notification_count.get(), 1);
     }
 
+    #[gpui::test]
+    fn asset_completion_only_rebuilds_its_cached_row(cx: &mut TestAppContext) {
+        use crate::{
+            Context, IntoElement, ParentElement, Render, StyleRefinement, Styled, Window, div, px,
+        };
+
+        struct Rows {
+            sources: [TestAssetSource; 2],
+            builds: Rc<Cell<[usize; 2]>>,
+            ready: Rc<Cell<[bool; 2]>>,
+        }
+
+        impl Render for Rows {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .children(self.sources.iter().enumerate().map(|(i, source)| {
+                        let source = source.clone();
+                        let builds = self.builds.clone();
+                        let ready = self.ready.clone();
+                        window.cached_element(
+                            ("row", i),
+                            StyleRefinement::default().w_full().h(px(40.)),
+                            cx,
+                            move |window, cx| {
+                                let mut counts = builds.get();
+                                counts[i] += 1;
+                                builds.set(counts);
+                                let mut loaded = ready.get();
+                                loaded[i] = window.use_asset::<TestAsset>(&source, cx).is_some();
+                                ready.set(loaded);
+                                div().size_full()
+                            },
+                        )
+                    }))
+            }
+        }
+
+        let (first, a) = oneshot::channel();
+        let (second, b) = oneshot::channel();
+        let builds = Rc::new(Cell::new([0; 2]));
+        let ready = Rc::new(Cell::new([false; 2]));
+        let (_, cx) = cx.add_window_view(|_, _| Rows {
+            sources: [TestAssetSource::new(0, [a]), TestAssetSource::new(1, [b])],
+            builds: builds.clone(),
+            ready: ready.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(ready.get(), [false, false]);
+        let [left, right] = builds.get();
+        assert!(second.send(Ok(1)).is_ok());
+        cx.run_until_parked();
+        assert_eq!(ready.get(), [false, true]);
+        assert_eq!(builds.get(), [left, right + 1]);
+        assert!(first.send(Ok(0)).is_ok());
+        cx.run_until_parked();
+        assert_eq!(ready.get(), [true, true]);
+        assert_eq!(builds.get(), [left + 1, right + 1]);
+    }
+
     struct TestAsset;
 
     #[derive(Clone)]

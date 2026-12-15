@@ -15,6 +15,14 @@ use crate::{
 pub struct RenderScope(Option<Rc<TypeIdHashMap<Rc<dyn Any>>>>);
 
 impl RenderScope {
+    pub(crate) fn same_globals(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
     pub fn with_global<G: Global>(mut self, value: G) -> Self {
         Rc::make_mut(self.0.get_or_insert_with(Rc::default))
             .insert(TypeId::of::<G>(), Rc::new(value));

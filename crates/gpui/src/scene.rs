@@ -67,6 +67,9 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    #[cfg(target_os = "macos")]
+    surface_operations: Vec<usize>,
+    video_geometry: Option<Rc<()>>,
 }
 
 #[expect(missing_docs)]
@@ -86,6 +89,9 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        #[cfg(target_os = "macos")]
+        self.surface_operations.clear();
+        self.video_geometry = None;
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -153,12 +159,30 @@ impl Scene {
             }
         };
         self.surfaces.iter_mut().for_each(&mut replace);
-        for operation in &mut self.paint_operations {
-            if let PaintOperation::Primitive(Primitive::Surface(surface)) = operation {
+        for &index in &self.surface_operations {
+            if let PaintOperation::Primitive(Primitive::Surface(surface)) =
+                &mut self.paint_operations[index]
+            {
                 replace(surface);
             }
         }
         changed
+    }
+
+    pub(crate) fn retain_video_geometry(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.animations.is_empty()
+            && self
+                .surfaces
+                .iter()
+                .any(|surface| surface.video_frame.is_some())
+        {
+            self.video_geometry = Some(Rc::new(()));
+        }
+    }
+
+    pub fn video_geometry(&self) -> Option<&Rc<()>> {
+        self.video_geometry.as_ref()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -324,6 +348,10 @@ impl Scene {
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
             self.push_primitive(&primitive, order);
         }
+        #[cfg(target_os = "macos")]
+        if kind == PrimitiveKind::Surface {
+            self.surface_operations.push(self.paint_operations.len());
+        }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
         true
@@ -364,6 +392,95 @@ impl Scene {
         }
     }
 
+    pub(crate) fn can_isolate(&self) -> bool {
+        self.layer_stack.is_empty()
+    }
+
+    fn can_replace_region(&self, capacity: usize) -> bool {
+        self.len() <= capacity
+            && self.animations.is_empty()
+            && self.surfaces.is_empty()
+            && self.native_views.is_empty()
+    }
+
+    pub(crate) fn insert_region(&mut self, scene: Rc<Scene>) -> bool {
+        let capacity = scene.len().max(4096).next_power_of_two();
+        if self.can_isolate()
+            && scene.can_replace_region(capacity)
+            && let Ok(count) = u32::try_from(capacity)
+            && let Some(orders) = self.primitive_bounds.reserve_orders(count)
+        {
+            self.splice_region(orders.start, None, &scene);
+            self.paint_operations
+                .push(PaintOperation::Region { orders, scene });
+            true
+        } else {
+            self.replay(0..scene.len(), &scene);
+            false
+        }
+    }
+
+    pub(crate) fn replace_region(&mut self, index: usize, scene: &mut Scene) -> bool {
+        let Some(PaintOperation::Region { orders, .. }) = self.paint_operations.get(index) else {
+            return false;
+        };
+        let orders = orders.clone();
+        if !scene.can_replace_region(orders.len()) {
+            return false;
+        }
+        scene.finish();
+        self.video_geometry = None;
+        self.splice_region(orders.start, Some(orders.end), scene);
+        if let PaintOperation::Region {
+            scene: previous, ..
+        } = &mut self.paint_operations[index]
+        {
+            if let Some(previous) = Rc::get_mut(previous) {
+                std::mem::swap(scene, previous);
+            } else {
+                *previous = Rc::new(std::mem::take(scene));
+            }
+        }
+        true
+    }
+
+    fn splice_region(&mut self, first: DrawOrder, limit: Option<DrawOrder>, scene: &Scene) {
+        macro_rules! replace {
+            ($field:ident) => {{
+                let target = &mut self.$field;
+                let (start, end) = match limit {
+                    Some(limit) => (
+                        target.partition_point(|item| item.order < first),
+                        target.partition_point(|item| item.order < limit),
+                    ),
+                    None => (target.len(), target.len()),
+                };
+                let replacement = scene.$field.iter().cloned().map(|mut item| {
+                    item.order += first - 1;
+                    item
+                });
+                target.splice(start..end, replacement);
+                end
+            }};
+        }
+        replace!(shadows);
+        replace!(quads);
+        replace!(paths);
+        replace!(underlines);
+        let previous_count = self.monochrome_sprites.len();
+        let old_end = replace!(monochrome_sprites);
+        if limit.is_some() && previous_count != self.monochrome_sprites.len() {
+            for animation in &mut self.animations {
+                if animation.sprite_index >= old_end {
+                    animation.sprite_index =
+                        animation.sprite_index + self.monochrome_sprites.len() - previous_count;
+                }
+            }
+        }
+        replace!(subpixel_sprites);
+        replace!(polychrome_sprites);
+    }
+
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         let mut operations = &prev_scene.paint_operations[range];
         self.paint_operations.reserve(operations.len());
@@ -379,6 +496,10 @@ impl Scene {
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
+                    operations = rest;
+                }
+                PaintOperation::Region { scene, .. } => {
+                    self.insert_region(scene.clone());
                     operations = rest;
                 }
                 PaintOperation::StartLayer(_) => {
@@ -437,12 +558,22 @@ impl Scene {
             }
         }
         let consumed = end + 2;
+        #[cfg(target_os = "macos")]
+        if layer_bounds.max_kind == PrimitiveKind::Surface {
+            let start = self.paint_operations.len();
+            self.surface_operations
+                .extend(primitives.iter().enumerate().filter_map(|(i, op)| {
+                    matches!(op, PaintOperation::Primitive(Primitive::Surface(_)))
+                        .then_some(start + i + 1)
+                }));
+        }
         self.paint_operations
             .extend(operations[..consumed].iter().cloned());
         Some(consumed)
     }
 
     pub fn finish(&mut self) {
+        self.video_geometry = None;
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
@@ -634,6 +765,10 @@ impl PrimitiveKind {
 #[derive(Clone)]
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    Region {
+        orders: Range<DrawOrder>,
+        scene: Rc<Scene>,
+    },
     /// Carries the layer's bounds once it's known to have no nested layers.
     StartLayer(Option<LayerBounds>),
     EndLayer,
@@ -958,7 +1093,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[cfg_attr(
     all(
         any(target_os = "linux", target_os = "freebsd"),
@@ -1521,7 +1656,9 @@ mod tests {
             .iter()
             .filter_map(|operation| match operation {
                 PaintOperation::StartLayer(bounds) => Some(bounds.is_some()),
-                PaintOperation::Primitive(_) | PaintOperation::EndLayer => None,
+                PaintOperation::Primitive(_)
+                | PaintOperation::Region { .. }
+                | PaintOperation::EndLayer => None,
             })
             .collect()
     }
