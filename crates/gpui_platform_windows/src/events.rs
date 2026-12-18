@@ -10,7 +10,7 @@ use windows::{
         UI::{
             Controls::*,
             HiDpi::*,
-            Input::{Ime::*, KeyboardAndMouse::*},
+            Input::{Ime::*, KeyboardAndMouse::*, Pointer::*},
             WindowsAndMessaging::*,
         },
     },
@@ -115,6 +115,13 @@ impl WindowsWindowInner {
             | WM_NCMBUTTONDOWN | WM_NCLBUTTONUP | WM_NCRBUTTONUP | WM_NCMBUTTONUP
                 if !self.hide_title_bar.get() =>
             {
+                None
+            }
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+                self.handle_touch(handle, msg, wparam.loword() as u32)
+            }
+            WM_CANCELMODE => {
+                self.cancel_touches();
                 None
             }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
@@ -505,6 +512,73 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    fn dispatch_touch(self: &Rc<Self>, event: TouchEvent) {
+        let window = Rc::downgrade(self);
+        self.executor
+            .spawn(async move {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let input = &window.state.callbacks.input;
+                if let Some(mut callback) = input.take() {
+                    callback(PlatformInput::Touch(event));
+                    input.set(Some(callback));
+                }
+            })
+            .detach();
+    }
+
+    fn cancel_touches(self: &Rc<Self>) {
+        for (_, event) in self.state.touches.borrow_mut().cancel_all() {
+            self.dispatch_touch(event);
+        }
+    }
+
+    fn handle_touch(self: &Rc<Self>, handle: HWND, msg: u32, id: u32) -> Option<isize> {
+        let mut info = POINTER_INFO::default();
+        if msg == WM_POINTERCAPTURECHANGED || unsafe { GetPointerInfo(id, &mut info) }.is_err() {
+            let (_, event) =
+                self.state
+                    .touches
+                    .borrow_mut()
+                    .update(&id, TouchPhase::Cancelled, None)?;
+            self.dispatch_touch(event);
+            return Some(0);
+        }
+        if info.pointerType != PT_TOUCH {
+            return None;
+        }
+        let mut position = info.ptPixelLocation;
+        let cancelled = info.pointerFlags.contains(POINTER_FLAG_CANCELED)
+            || !unsafe { ScreenToClient(handle, &mut position) }.as_bool();
+        let position = logical_point(
+            position.x as f32,
+            position.y as f32,
+            self.state.scale_factor.get(),
+        );
+        let mut contacts = self.state.touches.borrow_mut();
+        let event = if cancelled {
+            contacts
+                .update(&id, TouchPhase::Cancelled, None)
+                .map(|(_, event)| event)
+        } else if msg == WM_POINTERDOWN {
+            contacts.start(id, (), position)
+        } else {
+            let phase = if msg == WM_POINTERUP {
+                TouchPhase::Ended
+            } else {
+                TouchPhase::Moved
+            };
+            contacts
+                .update(&id, phase, Some(position))
+                .map(|(_, event)| event)
+        };
+        if let Some(event) = event {
+            self.dispatch_touch(event);
+        }
+        Some(0)
+    }
+
     fn handle_mouse_down_msg(
         &self,
         handle: HWND,
@@ -845,6 +919,7 @@ impl WindowsWindowInner {
         let this = self.clone();
 
         if !activated {
+            self.cancel_touches();
             this.state.cursor_visible.store(true, Ordering::Relaxed);
         }
 
