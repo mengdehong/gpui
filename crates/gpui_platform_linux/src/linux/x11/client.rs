@@ -305,6 +305,8 @@ pub struct X11ClientState {
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
 
+    touches: gpui::TouchContacts<(u16, u32), u32>,
+    supports_xinput_touch: bool,
     pub(crate) supports_xinput_gestures: bool,
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
@@ -327,6 +329,7 @@ impl X11ClientStatePtr {
         };
         let mut state = client.0.borrow_mut();
 
+        state.touches.remove_window(&x_window);
         if let Some(window) = state.windows.remove(&x_window) {
             window.frames.hide();
         }
@@ -614,6 +617,9 @@ impl X11Connection {
 
                 pointer_device_states,
 
+                touches: Default::default(),
+                supports_xinput_touch: xinput_version.major_version > 2
+                    || xinput_version.minor_version >= 2,
                 supports_xinput_gestures,
 
                 clipboard,
@@ -1314,6 +1320,34 @@ impl X11Client {
                 drop(state);
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
+            Event::XinputTouchBegin(event)
+            | Event::XinputTouchUpdate(event)
+            | Event::XinputTouchEnd(event) => {
+                let mut state = self.0.borrow_mut();
+                let key = (event.sourceid, event.detail);
+                let scale = 65536. * state.scale_factor;
+                let position = point(
+                    px(event.event_x as f32 / scale),
+                    px(event.event_y as f32 / scale),
+                );
+                let (id, touch) = match event.event_type {
+                    xinput::TOUCH_BEGIN_EVENT => (
+                        event.event,
+                        state.touches.start(key, event.event, position)?,
+                    ),
+                    xinput::TOUCH_UPDATE_EVENT => {
+                        state
+                            .touches
+                            .update(&key, gpui::TouchPhase::Moved, Some(position))?
+                    }
+                    _ => state
+                        .touches
+                        .update(&key, gpui::TouchPhase::Ended, Some(position))?,
+                };
+                drop(state);
+                self.get_window(id)?
+                    .handle_input(PlatformInput::Touch(touch));
+            }
             Event::XinputButtonPress(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
@@ -1792,6 +1826,7 @@ impl X11Client {
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
+        let supports_xinput_touch = state.supports_xinput_touch;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database
@@ -1833,6 +1868,7 @@ impl X11Client {
             scale_factor,
             appearance,
             parent_window,
+            supports_xinput_touch,
             supports_xinput_gestures,
             is_bgr,
         )?;

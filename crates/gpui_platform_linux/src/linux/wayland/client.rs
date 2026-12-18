@@ -38,7 +38,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -369,6 +369,8 @@ pub(crate) struct WaylandClientState {
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     seat_global: u32,
+    wl_touch: Option<wl_touch::WlTouch>,
+    touches: gpui::TouchContacts<i32, ObjectId>,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
@@ -574,6 +576,13 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
+    fn cancel_touches(&mut self) -> Vec<(WaylandWindowStatePtr, gpui::TouchEvent)> {
+        self.touches
+            .cancel_all()
+            .filter_map(|(id, event)| Some((self.windows.get(&id)?.clone(), event)))
+            .collect()
+    }
+
     fn cancel_pointer_scroll(&mut self) -> Option<(WaylandWindowStatePtr, PlatformInput)> {
         self.scroll_frame = ScrollFrame::default();
         let axes = std::mem::take(&mut self.finger_scroll_axes);
@@ -853,6 +862,7 @@ impl WaylandClientStatePtr {
     pub fn drop_window(&self, surface_id: &ObjectId) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
+        state.touches.remove_window(surface_id);
         let closed_window = state.windows.remove(surface_id).unwrap();
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
@@ -946,6 +956,9 @@ impl Drop for WaylandConnection {
 
         let mut state = self.0.borrow_mut();
         state.windows.clear();
+        if let Some(touch) = state.wl_touch.take() {
+            touch.release();
+        }
 
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
@@ -1126,6 +1139,8 @@ impl WaylandConnection {
             compositor_gpu,
             wl_seat: seat,
             seat_global,
+            wl_touch: None,
+            touches: Default::default(),
             wl_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
@@ -2067,6 +2082,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 state.wl_keyboard = Some(keyboard);
             }
             let cancel_scroll = state.cancel_pointer_scroll();
+            let mut cancelled = Vec::new();
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                state.wl_touch.get_or_insert_with(|| seat.get_touch(qh, ()));
+            } else if let Some(touch) = state.wl_touch.take() {
+                touch.release();
+                cancelled = state.cancel_touches();
+            }
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 let pointer = seat.get_pointer(qh, ());
 
@@ -2093,6 +2115,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 wl_pointer.release();
             }
             drop(state);
+            for (window, event) in cancelled {
+                window.handle_input(PlatformInput::Touch(event));
+            }
+
             if let Some((window, input)) = cancel_scroll {
                 window.handle_input(input);
             }
@@ -2471,6 +2497,71 @@ fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
         BTN_FORWARD | BTN_EXTRA => MouseButton::Navigate(NavigationDirection::Forward),
         _ => return None,
     })
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        touch: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use gpui::TouchPhase;
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        if state.wl_touch.as_ref() != Some(touch) {
+            return;
+        }
+        let input = match event {
+            wl_touch::Event::Down {
+                surface,
+                serial,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                let Some(window) = state.windows.get(&surface.id()) else {
+                    return;
+                };
+                if window.is_blocked() {
+                    return;
+                }
+                state.serial_tracker.update_with_focused_surface(
+                    SerialKind::MousePress,
+                    serial,
+                    Some(surface.clone()),
+                );
+                state
+                    .touches
+                    .start(id, surface.id(), point(px(x as f32), px(y as f32)))
+                    .map(|event| (surface.id(), event))
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => state.touches.update(
+                &id,
+                TouchPhase::Moved,
+                Some(point(px(x as f32), px(y as f32))),
+            ),
+            wl_touch::Event::Up { id, .. } => state.touches.update(&id, TouchPhase::Ended, None),
+            wl_touch::Event::Cancel => {
+                let cancelled = state.cancel_touches();
+                drop(state);
+                for (window, event) in cancelled {
+                    window.handle_input(PlatformInput::Touch(event));
+                }
+                return;
+            }
+            _ => return,
+        };
+        if let Some((id, event)) = input
+            && let Some(window) = state.windows.get(&id).cloned()
+        {
+            drop(state);
+            window.handle_input(PlatformInput::Touch(event));
+        }
+    }
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
