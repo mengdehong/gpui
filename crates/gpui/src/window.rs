@@ -7673,7 +7673,7 @@ impl Window {
                     CursorHideMode::OnTyping | CursorHideMode::OnTypingAndAction
                 )
             {
-                cx.platform.hide_cursor_until_mouse_moves();
+                cx.set_cursor_visibility(crate::CursorVisibility::HiddenUntilMouseMoves);
             }
         }
 
@@ -8112,7 +8112,7 @@ impl Window {
             && cx.cursor_hide_mode == CursorHideMode::OnTypingAndAction
             && self.last_input_was_keyboard()
         {
-            cx.platform.hide_cursor_until_mouse_moves();
+            cx.set_cursor_visibility(crate::CursorVisibility::HiddenUntilMouseMoves);
         }
     }
 

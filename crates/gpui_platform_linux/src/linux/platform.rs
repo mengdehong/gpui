@@ -1101,8 +1101,8 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().set_cursor_style(style)
     }
 
-    fn hide_cursor_until_mouse_moves(&self) {
-        self.connection.borrow().hide_cursor_until_mouse_moves()
+    fn set_cursor_visibility(&self, visibility: gpui::CursorVisibility) {
+        self.connection.borrow().set_cursor_visibility(visibility)
     }
 
     fn is_cursor_visible(&self) -> bool {

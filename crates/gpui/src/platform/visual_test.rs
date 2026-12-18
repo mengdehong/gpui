@@ -203,8 +203,8 @@ impl Platform for VisualTestPlatform {
         self.platform.set_cursor_style(style)
     }
 
-    fn hide_cursor_until_mouse_moves(&self) {
-        self.platform.hide_cursor_until_mouse_moves();
+    fn set_cursor_visibility(&self, visibility: crate::CursorVisibility) {
+        self.platform.set_cursor_visibility(visibility);
     }
 
     fn is_cursor_visible(&self) -> bool {

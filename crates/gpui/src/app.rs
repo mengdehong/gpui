@@ -540,6 +540,15 @@ pub enum QuitMode {
     Explicit,
 }
 
+/// The requested mouse cursor visibility.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CursorVisibility {
+    /// Restore the cursor immediately.
+    Visible,
+    /// Hide the cursor until pointer motion restores it.
+    HiddenUntilMouseMoves,
+}
+
 /// Controls when GPUI hides the mouse cursor in response to keyboard input.
 ///
 /// Restoration on mouse motion is handled by the platform layer; this enum
@@ -1518,10 +1527,15 @@ impl App {
         self.platform.is_cursor_visible()
     }
 
-    /// Hides the mouse cursor until the user moves the mouse over one of
-    /// this application's windows.
+    /// Changes cursor visibility without changing the keyboard hide policy.
+    pub fn set_cursor_visibility(&self, visibility: CursorVisibility) {
+        self.platform.set_cursor_visibility(visibility);
+    }
+
+    /// Hides the cursor until the next pointer motion.
+    #[deprecated(note = "use set_cursor_visibility(CursorVisibility::HiddenUntilMouseMoves)")]
     pub fn hide_cursor_until_mouse_moves(&mut self) {
-        self.platform.hide_cursor_until_mouse_moves();
+        self.set_cursor_visibility(CursorVisibility::HiddenUntilMouseMoves);
     }
 
     /// Returns whether non-essential animations (e.g. loading spinners) should
@@ -4177,6 +4191,21 @@ mod test {
             assert_eq!(tab_ids(controller, ids[2]), vec![ids[2]]);
             assert_eq!(tab_ids(controller, ids[3]), vec![ids[3]]);
         });
+    }
+
+    #[gpui::test]
+    fn cursor_restores_explicitly_or_on_motion(cx: &mut TestAppContext) {
+        use crate::CursorVisibility::{HiddenUntilMouseMoves, Visible};
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        cx.update(|_, cx| {
+            cx.set_cursor_visibility(HiddenUntilMouseMoves);
+            assert!(!cx.is_cursor_visible());
+            cx.set_cursor_visibility(Visible);
+            assert!(cx.is_cursor_visible());
+            cx.set_cursor_visibility(HiddenUntilMouseMoves);
+        });
+        cx.simulate_mouse_move(Default::default(), None, Default::default());
+        cx.update(|_, cx| assert!(cx.is_cursor_visible()));
     }
 
     #[gpui::test]

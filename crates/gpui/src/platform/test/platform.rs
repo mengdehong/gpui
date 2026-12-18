@@ -18,7 +18,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -35,6 +35,7 @@ pub(crate) struct TestPlatform {
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
+    cursor_visible: AtomicBool,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     current_primary_item: Mutex<Option<ClipboardItem>>,
@@ -211,6 +212,7 @@ impl TestPlatform {
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
             active_cursor: Default::default(),
+            cursor_visible: AtomicBool::new(true),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
             active_window: Default::default(),
@@ -735,10 +737,15 @@ impl Platform for TestPlatform {
         *self.active_cursor.lock() = style;
     }
 
-    fn hide_cursor_until_mouse_moves(&self) {}
+    fn set_cursor_visibility(&self, visibility: crate::CursorVisibility) {
+        self.cursor_visible.store(
+            visibility == crate::CursorVisibility::Visible,
+            Ordering::Relaxed,
+        );
+    }
 
     fn is_cursor_visible(&self) -> bool {
-        true
+        self.cursor_visible.load(Ordering::Relaxed)
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {

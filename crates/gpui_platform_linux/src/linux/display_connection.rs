@@ -158,8 +158,8 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.set_cursor_style(style), headless => ())
     }
 
-    pub(crate) fn hide_cursor_until_mouse_moves(&self) {
-        dispatch!(self, connection => connection.hide_cursor_until_mouse_moves(), headless => ())
+    pub(crate) fn set_cursor_visibility(&self, visibility: gpui::CursorVisibility) {
+        dispatch!(self, connection => connection.set_cursor_visibility(visibility), headless => ())
     }
 
     pub(crate) fn is_cursor_visible(&self) -> bool {

@@ -605,11 +605,19 @@ impl Platform for WebPlatform {
         }
     }
 
-    fn hide_cursor_until_mouse_moves(&self) {
-        if !self.cursor_visible.replace(false) {
+    fn set_cursor_visibility(&self, visibility: gpui::CursorVisibility) {
+        let visible = visibility == gpui::CursorVisibility::Visible;
+        if self.cursor_visible.replace(visible) == visible {
             return;
         }
-        set_body_cursor(&self.browser_window, "none");
+        set_body_cursor(
+            &self.browser_window,
+            if visible {
+                self.last_cursor_css.get()
+            } else {
+                "none"
+            },
+        );
     }
 
     fn is_cursor_visible(&self) -> bool {

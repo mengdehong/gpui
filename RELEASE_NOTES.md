@@ -55,7 +55,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))
 - gpui_scheduler: Add `dedicated()` to `BackgroundExecutor` and `LocalExecutor`, returning a `DedicatedBuilder` that names the thread dedicated work runs on: `executor.dedicated().name("worker").spawn(f)`. `Scheduler` implementations that create threads can override the new `Scheduler::spawn_dedicated_with` to honor the name. ([#352](https://github.com/zed-industries/gpui/pull/352))
-- gpui: Add `App::hide_cursor_until_mouse_moves`, exposing the platform capability that hides the mouse cursor until the user moves it over one of the application's windows.
+- gpui: Use `App::set_cursor_visibility` to restore the cursor immediately or hide it until the mouse moves. This replaces `App::hide_cursor_until_mouse_moves`.
 
 ### Changed
 

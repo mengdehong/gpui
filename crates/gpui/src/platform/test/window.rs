@@ -384,6 +384,11 @@ impl TestWindow {
         let Some(mut callback) = lock.input_callback.take() else {
             return false;
         };
+        if matches!(event, PlatformInput::MouseMove(_))
+            && let Some(platform) = lock.platform.upgrade()
+        {
+            platform.set_cursor_visibility(crate::CursorVisibility::Visible);
+        }
         drop(lock);
         let result = callback(event);
         self.0.lock().input_callback = Some(callback);

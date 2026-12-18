@@ -1446,8 +1446,12 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn hide_cursor_until_mouse_moves(&self) {
-        self.0.borrow_mut().hide_cursor_until_mouse_moves();
+    pub(crate) fn set_cursor_visibility(&self, visibility: gpui::CursorVisibility) {
+        let mut state = self.0.borrow_mut();
+        match visibility {
+            gpui::CursorVisibility::Visible => state.restore_cursor_after_hide(),
+            gpui::CursorVisibility::HiddenUntilMouseMoves => state.hide_cursor_until_mouse_moves(),
+        }
     }
 
     pub(crate) fn is_cursor_visible(&self) -> bool {

@@ -567,9 +567,8 @@ pub trait Platform: 'static {
 
     fn set_cursor_style(&self, style: CursorStyle);
 
-    /// Hides the mouse cursor until the user moves the mouse over one of
-    /// this application's windows.
-    fn hide_cursor_until_mouse_moves(&self);
+    /// Sets the visibility of the mouse cursor.
+    fn set_cursor_visibility(&self, visibility: crate::CursorVisibility);
 
     /// Returns whether the mouse cursor is currently visible.
     fn is_cursor_visible(&self) -> bool;

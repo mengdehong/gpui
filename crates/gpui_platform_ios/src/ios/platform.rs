@@ -419,7 +419,7 @@ impl Platform for IosPlatform {
         // iOS doesn't have visible cursors (except for Apple Pencil hover on iPad)
     }
 
-    fn hide_cursor_until_mouse_moves(&self) {}
+    fn set_cursor_visibility(&self, _visibility: gpui::CursorVisibility) {}
 
     fn is_cursor_visible(&self) -> bool {
         false

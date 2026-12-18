@@ -1054,12 +1054,14 @@ impl Platform for WindowsPlatform {
         }
     }
 
-    fn hide_cursor_until_mouse_moves(&self) {
-        if !self
+    fn set_cursor_visibility(&self, visibility: gpui::CursorVisibility) {
+        let visible = visibility == gpui::CursorVisibility::Visible;
+        if self
             .inner
             .state
             .cursor_visible
-            .swap(false, Ordering::Relaxed)
+            .swap(visible, Ordering::Relaxed)
+            == visible
         {
             return;
         }
@@ -1069,7 +1071,12 @@ impl Platform for WindowsPlatform {
                 continue;
             };
             if window.state.hovered.get() {
-                unsafe { SetCursor(None) };
+                let cursor = if visible {
+                    window.state.current_cursor.get()
+                } else {
+                    None
+                };
+                unsafe { SetCursor(cursor) };
                 break;
             }
         }
