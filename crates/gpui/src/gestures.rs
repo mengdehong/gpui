@@ -527,6 +527,7 @@ const VELOCITY_MAX_SAMPLES: usize = 20;
 /// Pinch recognition is not implemented yet, and additional touches are ignored
 /// while one is being recognized.
 pub(crate) struct TouchGestureRecognizer {
+    pair: Option<TouchPair>,
     tuning: GestureTuning,
     state: TouchGestureState,
     momentum: Option<Momentum>,
@@ -545,8 +546,89 @@ pub(crate) enum RecognizedTouchGesture {
         down: MouseDownEvent,
         up: MouseUpEvent,
     },
+    Pinch(crate::PinchEvent),
     TouchDrag(TouchDragEvent),
     LongPress(LongPressEvent),
+}
+
+struct TouchPair {
+    ids: [TouchId; 2],
+    initial: [Point<Pixels>; 2],
+    positions: [Point<Pixels>; 2],
+    mode: PairMode,
+}
+
+enum PairMode {
+    Pending,
+    Pinch(f32),
+    Swipe(Pixels),
+    Ignored,
+}
+
+impl TouchPair {
+    fn update(&mut self, event: &TouchEvent, slop: Pixels) -> Option<RecognizedTouchGesture> {
+        let index = self.ids.iter().position(|id| *id == event.id)?;
+        self.positions[index] = event.position;
+        let position = (self.initial[0] + self.initial[1]) / 2.;
+        let [a, b] = self.positions;
+        let span = ((a - b).magnitude() as f32).max(1.);
+        let movement = (a + b) / 2. - position;
+        let finishing = matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled);
+        let mut phase = event.phase;
+        if matches!(self.mode, PairMode::Pending) {
+            if finishing {
+                return None;
+            }
+            let initial = ((self.initial[0] - self.initial[1]).magnitude() as f32).max(1.);
+            let distance = px((span - initial).abs());
+            let [u, v] = [a - self.initial[0], b - self.initial[1]];
+            let both_moved = u.magnitude().min(v.magnitude()) as f32 > f32::from(slop) / 4.;
+            let parallel = (u.x > Pixels::ZERO) == (v.x > Pixels::ZERO)
+                && u.x.abs().min(v.x.abs()) > slop / 2.;
+            if parallel
+                && movement.x.abs() > slop
+                && movement.x.abs() > movement.y.abs() * 1.3
+                && movement.x.abs() > distance
+            {
+                self.mode = PairMode::Swipe(Pixels::ZERO);
+            } else if distance > slop * (if both_moved { 1.5 } else { 5. })
+                && distance > movement.x.abs().max(movement.y.abs()) * 1.25
+            {
+                self.mode = PairMode::Pinch(initial.max(12.));
+            } else if movement.y.abs() > slop * 2. && movement.y.abs() > movement.x.abs() * 1.3 {
+                self.mode = PairMode::Ignored;
+            } else {
+                return None;
+            }
+            phase = TouchPhase::Started;
+        }
+        match &mut self.mode {
+            PairMode::Pinch(previous) => {
+                let next = span.max(12.);
+                let delta = if finishing { 0. } else { next / *previous - 1. };
+                *previous = next;
+                Some(RecognizedTouchGesture::Pinch(crate::PinchEvent {
+                    position,
+                    delta,
+                    phase,
+                    ..Default::default()
+                }))
+            }
+            PairMode::Swipe(previous) => {
+                let dx = if finishing {
+                    Pixels::ZERO
+                } else {
+                    movement.x - *previous
+                };
+                *previous = movement.x;
+                Some(RecognizedTouchGesture::Scroll(ScrollEvent {
+                    source: ScrollSource::Trackpad,
+                    ..scroll_event(position, point(dx, Pixels::ZERO), phase)
+                }))
+            }
+            _ => None,
+        }
+    }
 }
 
 enum TouchGestureState {
@@ -617,6 +699,7 @@ impl TouchGestureRecognizer {
     pub(crate) fn new(tuning: GestureTuning) -> Self {
         Self {
             tuning,
+            pair: None,
             state: TouchGestureState::Idle,
             momentum: None,
             last_tap: None,
@@ -636,6 +719,43 @@ impl TouchGestureRecognizer {
         now: Instant,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
         let mut recognized = SmallVec::new();
+        if let Some(pair) = &mut self.pair {
+            if pair.ids.contains(&event.id) && event.phase != TouchPhase::Started {
+                recognized.extend(pair.update(event, self.tuning.touch_slop));
+                if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    self.pair = None;
+                }
+            }
+            return recognized;
+        }
+        if event.phase == TouchPhase::Started {
+            let first = match &self.state {
+                TouchGestureState::Pending { touch, .. }
+                | TouchGestureState::Panning { touch, .. }
+                | TouchGestureState::Caught(touch) => Some((touch.id, touch.last_position)),
+                _ => None,
+            };
+            if let Some((id, position)) = first
+                && id != event.id
+            {
+                let positions = [position, event.position];
+                let cancel = TouchEvent {
+                    id,
+                    phase: TouchPhase::Cancelled,
+                    position,
+                    ..Default::default()
+                };
+                recognized = self.handle_event_at(&cancel, now);
+                self.last_tap = None;
+                self.pair = Some(TouchPair {
+                    ids: [id, event.id],
+                    initial: positions,
+                    positions,
+                    mode: PairMode::Pending,
+                });
+                return recognized;
+            }
+        }
         match event.phase {
             TouchPhase::Started => {
                 let caught_fling = if let Some(momentum) = self.momentum.take() {
@@ -1046,6 +1166,10 @@ impl TouchGestureRecognizer {
             | TouchGestureState::LongPressing(_)
             | TouchGestureState::TouchDragging(_)) => other,
         };
+    }
+
+    pub(crate) fn cancel_momentum(&mut self) {
+        self.momentum = None;
     }
 
     pub(crate) fn has_momentum(&self) -> bool {
@@ -1938,39 +2062,46 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_touches_are_ignored_while_one_is_active() {
-        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
-        let now = Instant::now();
+    fn pinch_keeps_its_anchor_and_never_turns_into_a_tap() {
+        let mut r = TouchGestureRecognizer::new(GestureTuning::default());
+        let mut send = |id, phase, x| r.handle_event(&touch_event(TouchId(id), phase, x, 100.));
+        use TouchPhase::*;
+        send(1, Started, 100.);
+        send(2, Started, 200.);
+        assert!(
+            matches!(send(2,Moved,250.).as_slice(),[RecognizedTouchGesture::Pinch(p)] if p.phase==Started && p.delta==0.5 && p.position.x==px(150.))
+        );
+        assert!(
+            matches!(send(1,Moved,130.).as_slice(),[RecognizedTouchGesture::Pinch(p)] if p.delta<0. && p.position.x==px(150.))
+        );
+        assert!(
+            matches!(send(2,Ended,250.).as_slice(),[RecognizedTouchGesture::Pinch(p)] if p.phase==Ended)
+        );
+        assert!(send(1, Ended, 130.).is_empty());
+    }
 
-        recognizer.handle_event_at(
-            &touch_event(TouchId(1), TouchPhase::Started, 100., 100.),
-            now,
+    #[test]
+    fn parallel_contacts_cancel_a_pan_and_lock_to_horizontal_swipe() {
+        let mut r = TouchGestureRecognizer::new(GestureTuning::default());
+        let mut send = |id, phase, x| r.handle_event(&touch_event(TouchId(id), phase, x, 100.));
+        use TouchPhase::*;
+        send(1, Started, 80.);
+        send(1, Moved, 100.);
+        assert!(
+            matches!(send(2,Started,200.).as_slice(),[RecognizedTouchGesture::Scroll(s)] if s.touch_phase==Cancelled)
         );
-        let recognized = recognizer.handle_event_at(
-            &touch_event(TouchId(2), TouchPhase::Started, 200., 200.),
-            now + Duration::from_millis(8),
+        assert!(send(1, Moved, 130.).is_empty());
+        assert!(
+            matches!(send(2,Moved,230.).as_slice(),[RecognizedTouchGesture::Scroll(s)] if s.touch_phase==Started && s.source==ScrollSource::Trackpad)
         );
-        assert!(recognized.is_empty());
-        let recognized = recognizer.handle_event_at(
-            &touch_event(TouchId(2), TouchPhase::Moved, 200., 300.),
-            now + Duration::from_millis(16),
+        assert!(matches!(
+            send(1, Moved, 160.).as_slice(),
+            [RecognizedTouchGesture::Scroll(_)]
+        ));
+        assert!(
+            matches!(send(1,Cancelled,160.).as_slice(),[RecognizedTouchGesture::Scroll(s)] if s.touch_phase==Cancelled)
         );
-        assert!(recognized.is_empty());
-        let recognized = recognizer.handle_event_at(
-            &touch_event(TouchId(2), TouchPhase::Ended, 200., 300.),
-            now + Duration::from_millis(24),
-        );
-        assert!(recognized.is_empty());
-
-        // The first touch still resolves normally.
-        let recognized = recognizer.handle_event_at(
-            &touch_event(TouchId(1), TouchPhase::Moved, 100., 150.),
-            now + Duration::from_millis(32),
-        );
-        let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
-            panic!("expected scroll, got {recognized:?}");
-        };
-        assert_eq!(scroll.touch_phase, TouchPhase::Started);
+        assert!(send(2, Ended, 230.).is_empty());
     }
 
     #[test]

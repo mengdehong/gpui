@@ -81,6 +81,8 @@ pub struct WindowsWindowState {
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
 
+    pub touches: RefCell<gpui::TouchContacts<u32>>,
+    soft_keyboard: Cell<bool>,
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
     /// Shared with [`WindowsPlatformState::cursor_visible`].
@@ -196,6 +198,8 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            touches: Default::default(),
+            soft_keyboard: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
@@ -332,6 +336,33 @@ impl WindowsWindowInner {
             parent_hwnd: context.parent_hwnd,
             windows_build_number: context.windows_build_number,
         }))
+    }
+
+    fn set_soft_keyboard(self: &Rc<Self>, show: bool) {
+        use windows::{UI::ViewManagement::InputPane, Win32::System::WinRT::IInputPaneInterop};
+        let window = Rc::downgrade(self);
+        self.executor
+            .spawn(async move {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let Ok(factory) = windows::core::factory::<InputPane, IInputPaneInterop>() else {
+                    return;
+                };
+                let Ok(pane) = (unsafe { factory.GetForWindow::<InputPane>(window.hwnd) }) else {
+                    return;
+                };
+                if show {
+                    window
+                        .state
+                        .soft_keyboard
+                        .set(pane.TryShow().unwrap_or(false));
+                } else {
+                    let _ = pane.TryHide();
+                    window.state.soft_keyboard.set(false);
+                }
+            })
+            .detach();
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
@@ -817,6 +848,20 @@ impl PlatformWindow for WindowsWindow {
 
     fn capslock(&self) -> Capslock {
         current_capslock()
+    }
+
+    fn text_input_state_changed(&self, change: TextInputStateChange) {
+        if matches!(change, TextInputStateChange::FocusLost) && self.state.soft_keyboard.get() {
+            self.hide_soft_keyboard();
+        }
+    }
+
+    fn show_soft_keyboard(&self) {
+        self.inner.set_soft_keyboard(true);
+    }
+
+    fn hide_soft_keyboard(&self) {
+        self.inner.set_soft_keyboard(false);
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {

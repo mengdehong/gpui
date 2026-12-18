@@ -680,6 +680,7 @@ struct MacWindowState {
     hdr_video: bool,
     edr_headroom: Option<f32>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+    touches: gpui::TouchContacts<Retained<objc2::runtime::NSObject>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
@@ -1249,6 +1250,7 @@ impl MacWindow {
                     hdr_video: false,
                     edr_headroom: None,
                     request_frame_callback: None,
+                    touches: Default::default(),
                     event_callback: None,
                     activate_callback: None,
                     visibility_callback: None,
@@ -1309,6 +1311,33 @@ impl MacWindow {
                 .expect("GPUI view state ivar")
                 .load_ptr::<*mut c_void>(&*native_view)
                 .write(Rc::into_raw(window.0.clone()).cast_mut().cast());
+
+            if is_macos_version_at_least(NSOperatingSystemVersion {
+                majorVersion: 27,
+                minorVersion: 0,
+                patchVersion: 0,
+            }) {
+                static RECOGNIZER: std::sync::OnceLock<&AnyClass> = std::sync::OnceLock::new();
+                let class = *RECOGNIZER.get_or_init(|| {
+                    let mut builder =
+                        ClassBuilder::new(c"GPUIDirectTouch", class!(NSGestureRecognizer)).unwrap();
+                    for selector in [
+                        sel!(touchesBeganWithEvent:),
+                        sel!(touchesMovedWithEvent:),
+                        sel!(touchesEndedWithEvent:),
+                        sel!(touchesCancelledWithEvent:),
+                    ] {
+                        builder.add_method(
+                            selector,
+                            handle_direct_touch as extern "C" fn(_, Sel, *mut AnyObject),
+                        );
+                    }
+                    builder.register()
+                });
+                let recognizer: Retained<AnyObject> = msg_send![class, new];
+                let _: () = msg_send![&*recognizer, setAllowedTouchTypes: 1usize];
+                let _: () = msg_send![native_view, addGestureRecognizer: &*recognizer];
+            }
 
             if let Some(title) = titlebar
                 .as_ref()
@@ -3261,6 +3290,86 @@ extern "C" fn handle_key_event(
         }
 
         _ => Bool::NO,
+    }
+}
+
+extern "C" fn handle_direct_touch(this: &AnyObject, selector: Sel, native_event: *mut AnyObject) {
+    use gpui::TouchPhase;
+    let (mask, phase) = if selector == sel!(touchesBeganWithEvent:) {
+        (1usize, TouchPhase::Started)
+    } else if selector == sel!(touchesMovedWithEvent:) {
+        (2, TouchPhase::Moved)
+    } else if selector == sel!(touchesEndedWithEvent:) {
+        (8, TouchPhase::Ended)
+    } else {
+        (16, TouchPhase::Cancelled)
+    };
+    let mut events = SmallVec::<[gpui::TouchEvent; 2]>::new();
+    let view: *mut AnyObject = unsafe { msg_send![this, view] };
+    let Some(window) = (unsafe { view.as_ref().and_then(|view| window_state_if_set(view)) }) else {
+        return;
+    };
+    let mut state = window.lock();
+    let was_empty = state.touches.is_empty();
+    if phase == TouchPhase::Cancelled {
+        events.extend(state.touches.cancel_all().map(|(_, event)| event));
+    } else {
+        let height = state.content_size().height;
+        unsafe {
+            let touches: *mut AnyObject =
+                msg_send![native_event, touchesMatchingPhase: mask, inView: view];
+            let enumerator: *mut AnyObject = msg_send![touches, objectEnumerator];
+            loop {
+                let touch: Option<Retained<AnyObject>> = msg_send![enumerator, nextObject];
+                let Some(touch) = touch else {
+                    break;
+                };
+                let kind: NSInteger = msg_send![&*touch, type];
+                if kind != 0 {
+                    continue;
+                }
+                let identity: Retained<objc2::runtime::NSObject> = msg_send![&*touch, identity];
+                let location: NSPoint = msg_send![&*touch, locationInView: view];
+                let position = point(px(location.x as f32), height - px(location.y as f32));
+                let input = if phase == TouchPhase::Started {
+                    state.touches.start(identity, (), position)
+                } else {
+                    state
+                        .touches
+                        .update(&identity, phase, Some(position))
+                        .map(|(_, event)| event)
+                };
+                events.extend(input);
+            }
+        }
+    }
+    if events.is_empty() {
+        return;
+    }
+    let next: NSInteger = if phase == TouchPhase::Cancelled {
+        4
+    } else if state.touches.is_empty() {
+        3
+    } else if was_empty {
+        1
+    } else {
+        2
+    };
+    let executor = state.foreground_executor.clone();
+    drop(state);
+    executor
+        .spawn(async move {
+            let callback = window.lock().event_callback.take();
+            if let Some(mut callback) = callback {
+                for event in events {
+                    callback(PlatformInput::Touch(event));
+                }
+                window.lock().event_callback = Some(callback);
+            }
+        })
+        .detach();
+    unsafe {
+        let _: () = msg_send![this, setState: next];
     }
 }
 

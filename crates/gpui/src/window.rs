@@ -7189,6 +7189,11 @@ impl Window {
                 | FileDropEvent::Submit { .. },
             ) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
+            PlatformInput::Scroll(event)
+                if old_modality == InputModality::Touch && event.source.is_trackpad() =>
+            {
+                InputModality::Mouse
+            }
             PlatformInput::KeyUp(_)
             | PlatformInput::ModifiersChanged(_)
             | PlatformInput::MousePressure(_)
@@ -7459,10 +7464,20 @@ impl Window {
 
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
         match gesture {
+            RecognizedTouchGesture::Pinch(pinch) => {
+                self.mouse_position = pinch.position;
+                cx.propagate_event = true;
+                self.default_prevented = false;
+                self.dispatch_mouse_event(&pinch, cx);
+            }
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate_event = true;
+                self.default_prevented = false;
                 self.dispatch_mouse_event(&scroll_wheel, cx);
+                if scroll_wheel.touch_phase == crate::TouchPhase::Ended && self.default_prevented {
+                    self.touch_gestures.cancel_momentum();
+                }
             }
             RecognizedTouchGesture::Tap { down, up } => {
                 self.mouse_position = up.position;
@@ -11465,6 +11480,41 @@ mod tests {
             })
             .unwrap();
         assert_eq!(b_focus_count.get(), 1);
+    }
+
+    #[gpui::test]
+    fn preventing_touch_scroll_release_preserves_the_next_tap(cx: &mut TestAppContext) {
+        struct Surface(bool, usize);
+
+        impl Render for Surface {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let prevent = self.0;
+                div()
+                    .id("surface")
+                    .size_full()
+                    .on_scroll(move |event, window, _| {
+                        if prevent && event.touch_phase == TouchPhase::Ended {
+                            window.prevent_default();
+                        }
+                    })
+                    .on_click(cx.listener(|view, _, _, _| view.1 += 1))
+            }
+        }
+
+        for prevent in [false, true] {
+            let window = cx.add_window(move |_, _| Surface(prevent, 0));
+            dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+            for x in [40., 70., 100.] {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, x);
+            }
+            dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 100.);
+            dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 50.);
+            dispatch_touch(window, cx, TouchId(2), TouchPhase::Ended, 50.);
+            window
+                .update(cx, |view, _, _| assert_eq!(view.1, usize::from(prevent)))
+                .unwrap();
+        }
     }
 
     #[gpui::test]
