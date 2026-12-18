@@ -136,6 +136,101 @@ pub struct TouchEvent {
     pub force: Option<f32>,
 }
 
+#[doc(hidden)]
+pub struct TouchContacts<K, W = ()> {
+    next_id: u64,
+    active: SmallVec<[(K, W, TouchEvent); 2]>,
+}
+
+impl<K, W> Default for TouchContacts<K, W> {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            active: SmallVec::new(),
+        }
+    }
+}
+
+#[doc(hidden)]
+impl<K: PartialEq, W: Clone> TouchContacts<K, W> {
+    pub fn start(&mut self, key: K, window: W, position: Point<Pixels>) -> Option<TouchEvent> {
+        if self.active.iter().any(|(k, _, _)| *k == key) {
+            return None;
+        }
+        self.next_id += 1;
+        let event = TouchEvent {
+            id: TouchId(self.next_id),
+            phase: TouchPhase::Started,
+            position,
+            ..Default::default()
+        };
+        self.active.push((key, window, event.clone()));
+        Some(event)
+    }
+
+    pub fn update(
+        &mut self,
+        key: &K,
+        phase: TouchPhase,
+        position: Option<Point<Pixels>>,
+    ) -> Option<(W, TouchEvent)> {
+        if phase == TouchPhase::Started {
+            return None;
+        }
+        let index = self.active.iter().position(|(k, _, _)| k == key)?;
+        let (_, window, event) = &mut self.active[index];
+        if let Some(position) = position {
+            event.position = position;
+        }
+        event.phase = phase;
+        if phase == TouchPhase::Moved {
+            return Some((window.clone(), event.clone()));
+        }
+        let (_, window, event) = self.active.swap_remove(index);
+        Some((window, event))
+    }
+
+    pub fn cancel_all(&mut self) -> impl Iterator<Item = (W, TouchEvent)> + '_ {
+        self.active.drain(..).map(|(_, w, mut event)| {
+            event.phase = TouchPhase::Cancelled;
+            (w, event)
+        })
+    }
+
+    pub fn remove_window(&mut self, window: &W)
+    where
+        W: PartialEq,
+    {
+        self.active.retain(|(_, w, _)| w != window);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reused_contacts_keep_their_own_window_position_and_lifetime() {
+    let mut contacts = TouchContacts::default();
+    let origin = Point::default();
+    let first = contacts.start(7, 1, origin).unwrap();
+    contacts.start(8, 2, origin).unwrap();
+    let moved = point(crate::px(11.), crate::px(2.));
+    contacts.update(&7, TouchPhase::Moved, Some(moved)).unwrap();
+    let (window, up) = contacts.update(&7, TouchPhase::Ended, None).unwrap();
+    assert_eq!((window, up.id, up.position), (1, first.id, moved));
+    assert_ne!(contacts.start(7, 2, origin).unwrap().id, first.id);
+    assert_eq!(
+        contacts
+            .cancel_all()
+            .filter(|(w, e)| *w == 2 && e.phase == TouchPhase::Cancelled)
+            .count(),
+        2
+    );
+    assert!(contacts.update(&7, TouchPhase::Ended, None).is_none());
+}
+
 impl Sealed for TouchEvent {}
 impl InputEvent for TouchEvent {
     fn to_platform_input(self) -> PlatformInput {
