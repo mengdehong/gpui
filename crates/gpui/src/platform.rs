@@ -502,6 +502,12 @@ pub trait Platform: 'static {
     fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>);
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>>;
 
+    fn prevent_display_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Display sleep prevention for {reason:?} is unavailable"
+        )))
+    }
+
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]
     /// when the platform cannot determine it.
     fn power_mode(&self) -> PowerMode {

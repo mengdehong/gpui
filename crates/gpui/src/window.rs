@@ -3131,6 +3131,16 @@ impl Window {
         self.visibility.is_visible()
     }
 
+    /// Keeps the display awake until the guard is dropped. Uses a visibility-scoped
+    /// inhibitor when supported, otherwise a desktop-wide request. Use
+    /// [`App::prevent_idle_sleep`] separately to keep the system awake.
+    pub fn prevent_display_sleep(&self, reason: &str, cx: &App) -> Task<Result<ActivityGuard>> {
+        match self.prevent_idle_while_visible() {
+            Some(guard) => Task::ready(Ok(guard)),
+            None => cx.platform.prevent_display_sleep(reason),
+        }
+    }
+
     #[expect(missing_docs)]
     pub fn prevent_idle_while_visible(&self) -> Option<ActivityGuard> {
         self.platform_window.prevent_idle_while_visible()

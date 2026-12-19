@@ -141,6 +141,7 @@ impl WindowsPlatformState {
 }
 
 struct PowerRequest {
+    kind: POWER_REQUEST_TYPE,
     handle: HANDLE,
     // `PowerCreateRequest` retains a pointer into the reason string for the
     // lifetime of the handle, so the UTF-16 buffer must outlive the request.
@@ -150,7 +151,7 @@ struct PowerRequest {
 unsafe impl Send for PowerRequest {}
 
 impl PowerRequest {
-    fn prevent_idle_sleep(reason: &str) -> Result<Self> {
+    fn create(reason: &str, kind: POWER_REQUEST_TYPE) -> Result<Self> {
         let mut reason = reason.encode_utf16().chain([0]).collect::<Vec<_>>();
         let context = REASON_CONTEXT {
             Version: POWER_REQUEST_CONTEXT_VERSION,
@@ -161,7 +162,7 @@ impl PowerRequest {
         };
         let handle = unsafe { PowerCreateRequest(&context) }
             .context("Failed to create a Windows power request")?;
-        if let Err(error) = unsafe { PowerSetRequest(handle, PowerRequestSystemRequired) } {
+        if let Err(error) = unsafe { PowerSetRequest(handle, kind) } {
             unsafe { CloseHandle(handle) }
                 .context("Failed to close the Windows power request")
                 .log_err();
@@ -169,6 +170,7 @@ impl PowerRequest {
         }
         Ok(Self {
             handle,
+            kind,
             _reason: reason,
         })
     }
@@ -176,7 +178,7 @@ impl PowerRequest {
 
 impl Drop for PowerRequest {
     fn drop(&mut self) {
-        unsafe { PowerClearRequest(self.handle, PowerRequestSystemRequired) }
+        unsafe { PowerClearRequest(self.handle, self.kind) }
             .context("Failed to clear the Windows power request")
             .log_err();
         unsafe { CloseHandle(self.handle) }
@@ -633,7 +635,14 @@ impl Platform for WindowsPlatform {
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(
-            PowerRequest::prevent_idle_sleep(reason)
+            PowerRequest::create(reason, PowerRequestSystemRequired)
+                .map(|request| ActivityGuard::new(move || drop(request))),
+        )
+    }
+
+    fn prevent_display_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
+        Task::ready(
+            PowerRequest::create(reason, PowerRequestDisplayRequired)
                 .map(|request| ActivityGuard::new(move || drop(request))),
         )
     }

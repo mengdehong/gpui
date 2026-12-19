@@ -236,6 +236,11 @@ impl TestAppContext {
         self.test_platform.active_idle_sleep_preventions()
     }
 
+    /// Returns the number of active display sleep prevention tokens.
+    pub fn active_display_sleep_preventions(&self) -> usize {
+        self.test_platform.active_display_sleep_preventions()
+    }
+
     /// Sets the delay for subsequent idle sleep prevention acquisitions.
     pub fn set_idle_sleep_prevention_delay(&self, delay: Duration) {
         self.test_platform.set_idle_sleep_prevention_delay(delay);

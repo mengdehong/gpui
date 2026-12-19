@@ -50,6 +50,7 @@ pub(crate) struct TestPlatform {
     pub expect_restart:
         RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
     idle_sleep_prevention_count: Arc<AtomicUsize>,
+    display_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
     headless_renderer_factory:
@@ -223,6 +224,7 @@ impl TestPlatform {
             #[cfg(target_os = "macos")]
             current_find_pasteboard_item: Mutex::new(None),
             idle_sleep_prevention_count: Arc::new(AtomicUsize::new(0)),
+            display_sleep_prevention_count: Arc::new(AtomicUsize::new(0)),
             idle_sleep_prevention_delay: Cell::new(Duration::ZERO),
             idle_sleep_prevention_fails: Cell::new(false),
             weak: weak.clone(),
@@ -377,6 +379,11 @@ impl TestPlatform {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn active_display_sleep_preventions(&self) -> usize {
+        self.display_sleep_prevention_count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn active_idle_sleep_preventions(&self) -> usize {
         self.idle_sleep_prevention_count.load(Ordering::SeqCst)
     }
@@ -462,6 +469,14 @@ impl Platform for TestPlatform {
 
     fn thermal_state(&self) -> ThermalState {
         ThermalState::Nominal
+    }
+
+    fn prevent_display_sleep(&self, _reason: &str) -> Task<Result<ActivityGuard>> {
+        let count = self.display_sleep_prevention_count.clone();
+        count.fetch_add(1, Ordering::SeqCst);
+        Task::ready(Ok(ActivityGuard::new(move || {
+            count.fetch_sub(1, Ordering::SeqCst);
+        })))
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {

@@ -348,6 +348,26 @@ struct StartupEnvironment {
 }
 
 impl LinuxPlatform {
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn inhibit(&self, reason: &str, flags: InhibitFlags) -> Task<Result<ActivityGuard>> {
+        let executor = self.background_executor();
+        let (guard_tx, guard_rx) = oneshot::channel();
+        executor
+            .spawn({
+                let executor = executor.clone();
+                let reason = reason.to_owned();
+                async move {
+                    guard_tx
+                        .send(inhibit_idle_sleep(&reason, flags, executor).await)
+                        .ok();
+                }
+            })
+            .detach();
+        executor
+            .clone()
+            .spawn(async move { await_idle_sleep_prevention(guard_rx, &executor).await })
+    }
+
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
         Self::with_startup(allowed_modes, || ()).0
@@ -677,22 +697,12 @@ impl Platform for LinuxPlatform {
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
-        let executor = self.background_executor();
-        let (guard_tx, guard_rx) = oneshot::channel();
-        executor
-            .spawn({
-                let executor = executor.clone();
-                let reason = reason.to_owned();
-                async move {
-                    guard_tx
-                        .send(inhibit_idle_sleep(&reason, executor).await)
-                        .ok();
-                }
-            })
-            .detach();
-        executor
-            .clone()
-            .spawn(async move { await_idle_sleep_prevention(guard_rx, &executor).await })
+        self.inhibit(reason, InhibitFlags::SUSPEND)
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn prevent_display_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
+        self.inhibit(reason, InhibitFlags::IDLE)
     }
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
@@ -1748,7 +1758,14 @@ pub(super) fn compositor_gpu_hint_from_dev_t(
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
-async fn inhibit_idle_sleep(reason: &str, executor: BackgroundExecutor) -> Result<ActivityGuard> {
+async fn inhibit_idle_sleep(
+    reason: &str,
+    flags: InhibitFlags,
+    executor: BackgroundExecutor,
+) -> Result<ActivityGuard> {
+    if flags == InhibitFlags::IDLE {
+        return inhibit_sleep_with_portal(reason, flags, executor).await;
+    }
     #[cfg(target_os = "linux")]
     {
         let logind_error = match futures::future::select(
@@ -1762,12 +1779,12 @@ async fn inhibit_idle_sleep(reason: &str, executor: BackgroundExecutor) -> Resul
             futures::future::Either::Right(_) => anyhow!("Logind sleep inhibition timed out"),
         };
 
-        inhibit_sleep_with_portal(reason, executor)
+        inhibit_sleep_with_portal(reason, flags, executor)
             .await
             .with_context(|| format!("Logind sleep inhibition failed: {logind_error:#}"))
     }
     #[cfg(not(target_os = "linux"))]
-    inhibit_sleep_with_portal(reason, executor).await
+    inhibit_sleep_with_portal(reason, flags, executor).await
 }
 
 #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
@@ -1798,17 +1815,14 @@ async fn inhibit_sleep_with_logind(reason: &str) -> Result<ActivityGuard> {
 #[cfg(any(feature = "wayland", feature = "x11"))]
 async fn inhibit_sleep_with_portal(
     reason: &str,
+    flags: InhibitFlags,
     executor: BackgroundExecutor,
 ) -> Result<ActivityGuard> {
     let proxy = InhibitProxy::new()
         .await
         .context("Idle sleep prevention portal is unavailable")?;
     let request = proxy
-        .inhibit(
-            None,
-            InhibitFlags::SUSPEND,
-            InhibitOptions::default().set_reason(reason),
-        )
+        .inhibit(None, flags, InhibitOptions::default().set_reason(reason))
         .await
         .context("Failed to request idle sleep prevention")?;
     request

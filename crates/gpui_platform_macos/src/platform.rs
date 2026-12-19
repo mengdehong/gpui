@@ -1309,6 +1309,13 @@ impl Platform for MacPlatform {
         )))
     }
 
+    fn prevent_display_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
+        Task::ready(Ok(AppleActivity::begin(
+            reason,
+            NSActivityOptions::IdleDisplaySleepDisabled,
+        )))
+    }
+
     fn power_mode(&self) -> PowerMode {
         process_info::power_mode()
     }
