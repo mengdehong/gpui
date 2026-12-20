@@ -29,6 +29,7 @@ anyhow.workspace = true
 bytemuck.workspace = true
 cosmic-text = { git = "https://github.com/pop-os/cosmic-text.git", rev = "8195b1160ea3aaa7c0fd1b079158de808dc027fb" }
 etagere.workspace = true
+icu_properties.workspace = true
 itertools.workspace = true
 image = { workspace = true, optional = true }
 log.workspace = true
