@@ -48,6 +48,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Set a `ScrollPhysics` app global to override touch scroll deceleration in newly opened windows.
+
 - gpui: Add `Window::prevent_display_sleep` on macOS, Windows and Linux, preferring window-scoped inhibition on Wayland.
 
 - gpui: `gpui::queue` and its `PriorityQueueSender` and `PriorityQueueReceiver` re-exports are available on every target. They were limited to Windows, Linux, FreeBSD and the web unless the `test-support` or `bench-support` feature was on. ([#398](https://github.com/zed-industries/gpui/pull/398))

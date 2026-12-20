@@ -28,7 +28,7 @@ use crate::{
     prelude::*, px, rems, size, transparent_black,
 };
 
-use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
+use crate::gestures::{RecognizedTouchGesture, TouchGestureRecognizer};
 use crate::interactive::{ScrollDelta, ScrollEvent, TouchEvent};
 use crate::scroll_acceleration::WheelAcceleration;
 use crate::{ActivityGuard, RenderScope};
@@ -2940,11 +2940,7 @@ impl Window {
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
             wheel_acceleration: WheelAcceleration::default(),
-            touch_gestures: TouchGestureRecognizer::new(
-                cx.platform
-                    .gestures()
-                    .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
-            ),
+            touch_gestures: TouchGestureRecognizer::for_app(cx),
             touch_prediction_enabled: true,
             long_press_timer: None,
             long_press_capture: None,

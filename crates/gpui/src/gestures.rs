@@ -168,7 +168,24 @@ pub enum ScrollPhysics {
     },
 }
 
+impl crate::Global for ScrollPhysics {}
+
 impl ScrollPhysics {
+    fn is_valid(self) -> bool {
+        match self {
+            Self::Exponential { decay_per_ms } => decay_per_ms > 0. && decay_per_ms < 1.,
+            Self::FrictionSpline {
+                friction,
+                pixels_per_inch,
+            } => {
+                friction.is_finite()
+                    && friction > 0.
+                    && pixels_per_inch.is_finite()
+                    && pixels_per_inch > 0.
+            }
+        }
+    }
+
     /// iOS scroll feel: `UIScrollView`'s normal deceleration rate.
     pub fn ios() -> Self {
         Self::Exponential {
@@ -696,6 +713,19 @@ struct Momentum {
 }
 
 impl TouchGestureRecognizer {
+    pub(crate) fn for_app(cx: &crate::App) -> Self {
+        let mut tuning = cx
+            .platform
+            .gestures()
+            .map_or_else(GestureTuning::default, |gestures| gestures.tuning());
+        if let Some(&physics) = cx.try_global::<ScrollPhysics>()
+            && physics.is_valid()
+        {
+            tuning.scroll_physics = physics;
+        }
+        Self::new(tuning)
+    }
+
     pub(crate) fn new(tuning: GestureTuning) -> Self {
         Self {
             tuning,
@@ -1763,6 +1793,41 @@ mod tests {
             (total_with_prediction - total_without_prediction).abs() < 0.01,
             "totals diverged: {total_with_prediction} vs {total_without_prediction}"
         );
+    }
+
+    #[gpui::test]
+    fn app_scroll_physics_only_changes_post_release_motion(cx: &mut crate::TestAppContext) {
+        let fling = |cx: &crate::App| {
+            let mut recognizer = TouchGestureRecognizer::for_app(cx);
+            let now = Instant::now();
+            let event = |phase, y| touch_event(TouchId(1), phase, 100., y);
+            recognizer.handle_event_at(&event(TouchPhase::Started, 300.), now);
+            let release = now + Duration::from_millis(20);
+            let drag = recognizer.handle_event_at(&event(TouchPhase::Moved, 260.), release);
+            let [RecognizedTouchGesture::Scroll(scroll)] = drag.as_slice() else {
+                panic!("expected a drag");
+            };
+            assert_eq!(scroll.delta.pixel_delta(px(16.)).y, px(-40.));
+            recognizer.handle_event_at(&event(TouchPhase::Ended, 260.), release);
+            let Some(RecognizedTouchGesture::Scroll(scroll)) =
+                recognizer.tick_momentum_at(release + Duration::from_secs(10))
+            else {
+                panic!("expected a fling");
+            };
+            assert_eq!(scroll.touch_phase, TouchPhase::Ended);
+            -f32::from(scroll.delta.pixel_delta(px(16.)).y)
+        };
+        cx.update(|cx| {
+            let default_distance = fling(cx);
+            cx.set_global(ScrollPhysics::Exponential {
+                decay_per_ms: 0.9975,
+            });
+            let distance = fling(cx);
+            assert!((distance - 795.).abs() < 1., "distance: {distance}");
+            assert!((distance / default_distance - 0.8).abs() < 0.001);
+            cx.set_global(ScrollPhysics::Exponential { decay_per_ms: 1. });
+            assert_eq!(fling(cx), default_distance);
+        });
     }
 
     #[test]
