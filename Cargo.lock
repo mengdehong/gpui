@@ -2300,6 +2300,7 @@ dependencies = [
  "gpui",
  "gpui_util",
  "gpui_video_frame",
+ "icu_properties",
  "image",
  "itertools 0.14.0",
  "js-sys",

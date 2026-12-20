@@ -12,6 +12,10 @@ use gpui::{
 };
 
 use gpui_util::collections::FxHashMap;
+use icu_properties::{
+    CodePointSetData,
+    props::{Emoji, EmojiPresentation},
+};
 use itertools::Itertools;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
@@ -64,6 +68,7 @@ struct CosmicTextSystemState {
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+    emoji_fonts: Option<Vec<(FontId, SharedString)>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
@@ -196,6 +201,7 @@ impl CosmicTextSystem {
                 loaded_font_ids_by_key: FxHashMap::default(),
                 font_ids_by_cosmic_id: FxHashMap::default(),
                 font_ids_by_family_cache: FxHashMap::default(),
+                emoji_fonts: None,
                 system_font_fallback,
                 missing_glyph_sink: None,
             })
@@ -242,7 +248,12 @@ impl PlatformTextSystem for CosmicTextSystem {
             state.font_ids_by_family_cache[&key].as_ref()
         };
 
-        let ix = find_best_match(font, candidates, &state)?;
+        let candidates = candidates
+            .iter()
+            .copied()
+            .filter(|&id| state.can_be_primary(id))
+            .collect::<SmallVec<[_; 4]>>();
+        let ix = find_best_match(font, &candidates, &state)?;
 
         Ok(candidates[ix])
     }
@@ -328,6 +339,17 @@ impl CosmicTextSystemState {
         &self.loaded_fonts[font_id.0]
     }
 
+    fn can_be_primary(&self, id: FontId) -> bool {
+        if charmap_covers(&self.loaded_fonts, id, 'm') {
+            return true;
+        }
+        let face = self.font_system.db().face(self.loaded_font(id).font.id());
+        matches!(
+            face.map(|f| f.post_script_name.as_str()),
+            Some("SegoeFluentIcons" | "Segoe Fluent Icons")
+        )
+    }
+
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
         let loaded_font = self.loaded_font(font_id);
         let Some(face) = self.font_system.db().face(loaded_font.font.id()) else {
@@ -369,6 +391,7 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        self.emoji_fonts = None;
         let db = self.font_system.db_mut();
         for bytes in fonts {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
@@ -431,7 +454,7 @@ impl CosmicTextSystemState {
             .db()
             .faces()
             .filter(|face| face.families.iter().any(|family| *name == family.0))
-            .map(|face| (face.id, face.post_script_name.clone()))
+            .map(|face| face.id)
             .collect::<SmallVec<[_; 4]>>();
 
         // Load a variable face once per named instance weight, so that
@@ -439,17 +462,13 @@ impl CosmicTextSystemState {
         // default instance for every weight.
         let families = families
             .into_iter()
-            .flat_map(|(id, name)| {
-                self.weights_of(id)
-                    .into_iter()
-                    .map(move |w| (id, name.clone(), w))
-            })
+            .flat_map(|id| self.weights_of(id).into_iter().map(move |w| (id, w)))
             .collect::<SmallVec<[_; 4]>>();
 
         let cosmic_features = cosmic_font_features(features)?;
 
         let mut loaded_font_ids = SmallVec::new();
-        for (database_id, postscript_name, (weight, variable)) in families {
+        for (database_id, (weight, variable)) in families {
             let key = LoadedFontKey {
                 database_id,
                 font: loaded_font_key.clone(),
@@ -474,26 +493,6 @@ impl CosmicTextSystemState {
                     },
                 )
                 .context("Could not load font")?;
-
-            // HACK: To let the storybook run and render Windows caption icons. We should actually do better font fallback.
-            let allowed_bad_font_names = [
-                "SegoeFluentIcons", // NOTE: Segoe fluent icons postscript name is inconsistent
-                "Segoe Fluent Icons",
-            ];
-
-            // This only decides whether a face can be a primary font. The
-            // editor measures layout with the width of 'm' and would panic
-            // without it.
-            //
-            // Don't remove the face from the font database. Arabic, Devanagari
-            // and emoji fonts often have no Latin glyphs, and they are exactly
-            // what cosmic-text falls back to when the primary font lacks a
-            // glyph.
-            if font.as_swash().charmap().map('m') == 0
-                && !allowed_bad_font_names.contains(&postscript_name.as_str())
-            {
-                continue;
-            };
 
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
@@ -855,6 +854,46 @@ impl CosmicTextSystemState {
         layout.descent = layout.descent.max(segment.descent);
     }
 
+    fn load_emoji_fonts(&mut self) -> Vec<(FontId, SharedString)> {
+        let faces = self
+            .font_system
+            .db()
+            .faces()
+            .filter(|face| face.post_script_name.contains("Emoji"))
+            .map(|face| (face.id, face.weight))
+            .collect::<Vec<_>>();
+        faces
+            .into_iter()
+            .filter_map(|(id, weight)| {
+                let id = self.font_id_for_cosmic_id(id, weight).ok()?;
+                let family = self.font_match_properties(id)?.primary_family_name;
+                self.loaded_font(id)
+                    .has_color_glyphs
+                    .then_some((id, family))
+            })
+            .collect()
+    }
+
+    fn emoji_font(
+        &mut self,
+        base: char,
+        properties: &FontMatchProperties,
+    ) -> Option<(FontId, SharedString)> {
+        if let Some(face) = properties.fallback_chain.iter().find(|(id, _)| {
+            self.loaded_font(*id).has_color_glyphs && charmap_covers(&self.loaded_fonts, *id, base)
+        }) {
+            return Some(face.clone());
+        }
+        if self.emoji_fonts.is_none() {
+            self.emoji_fonts = Some(self.load_emoji_fonts());
+        }
+        self.emoji_fonts
+            .as_ref()?
+            .iter()
+            .find(|(id, _)| charmap_covers(&self.loaded_fonts, *id, base))
+            .cloned()
+    }
+
     fn layout_line_no_separators(
         &mut self,
         text: &str,
@@ -893,27 +932,19 @@ impl CosmicTextSystemState {
                 })
                 .collect();
 
-            let spans = if properties.fallback_chain.is_empty() {
-                let mut spans = SmallVec::<[RunSpan; 4]>::new();
-                spans.push(RunSpan {
-                    start: offs,
-                    end: run_end,
-                    slot: None,
-                    font_id: run.font_id,
-                });
-                spans
-            } else {
-                let loaded_fonts = &self.loaded_fonts;
-                let covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
-                compute_run_spans(
-                    text,
-                    offs,
-                    run.len,
-                    run.font_id,
-                    &properties.fallback_chain,
-                    &covers,
-                )
-            };
+            let spans = compute_run_spans(
+                text,
+                offs,
+                run.len,
+                run.font_id,
+                &properties.fallback_chain,
+                &|id, ch| {
+                    (id == run.font_id
+                        || !self.loaded_font(id).has_color_glyphs
+                        || !CodePointSetData::new::<Emoji>().contains(ch))
+                        && charmap_covers(&self.loaded_fonts, id, ch)
+                },
+            );
 
             for span in spans {
                 let attrs = match span.slot {
@@ -921,6 +952,25 @@ impl CosmicTextSystemState {
                     Some(ix) => &fallback_attrs[ix],
                 };
                 attrs_list.add_span(span.start..span.end, attrs);
+            }
+            let run_text = &text[offs..run_end];
+            if !self.loaded_font(run.font_id).has_color_glyphs
+                && !run_text.is_ascii()
+                && run_text.chars().any(|ch| {
+                    ch == '\u{fe0f}' || CodePointSetData::new::<EmojiPresentation>().contains(ch)
+                })
+            {
+                for (offset, cluster) in run_text.grapheme_indices(true) {
+                    if let Some(base) = emoji_base(cluster)
+                        && let Some((id, name)) = self.emoji_font(base, &properties)
+                    {
+                        let start = offs + offset;
+                        attrs_list.add_span(
+                            start..start + cluster.len(),
+                            &self.fallback_attributes(&properties, id, &name),
+                        );
+                    }
+                }
             }
             offs = run_end;
         }
@@ -1275,6 +1325,17 @@ fn pick_covering_slot(
         .position(|(fb_id, _)| covers(*fb_id, ch))
 }
 
+fn emoji_base(cluster: &str) -> Option<char> {
+    let mut chars = cluster.chars();
+    let base = chars.next()?;
+    let color = match chars.next() {
+        Some('\u{fe0e}') => false,
+        Some('\u{fe0f}') => CodePointSetData::new::<Emoji>().contains(base),
+        _ => CodePointSetData::new::<EmojiPresentation>().contains(base),
+    };
+    color.then_some(base)
+}
+
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
     loaded_fonts
         .get(id.0)
@@ -1374,6 +1435,50 @@ mod tests {
             Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf")),
         ])?;
         assert_eq!(text_system.all_font_names(), ["IBM Plex Sans", "Lilex"]);
+        Ok(())
+    }
+
+    #[test]
+    fn emoji_presentation_prefers_color_without_changing_text() -> Result<()> {
+        let system = CosmicTextSystem::new_without_system_fonts("TestSymbols");
+        system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/TestSymbols.ttf"
+        ))])?;
+        let font_id = system.font_id(&gpui::font("TestSymbols"))?;
+        let shape = |font_id, text: &str| {
+            system.layout_line(
+                text,
+                gpui::px(16.),
+                &[gpui::FontRun {
+                    font_id,
+                    len: text.len(),
+                }],
+            )
+        };
+        assert!(!shape(font_id, "😊").runs[0].glyphs[0].is_emoji);
+        system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/TestColorEmoji.ttf"
+        ))])?;
+        let line = shape(font_id, "m😊😨❤");
+        let glyphs = line
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| (glyph.index, glyph.is_emoji))
+            .collect::<Vec<_>>();
+        assert_eq!(glyphs, [(0, false), (1, true), (5, true), (9, false)]);
+        assert!(shape(font_id, "❤\u{fe0f}").runs[0].glyphs[0].is_emoji);
+        assert!(!shape(font_id, "😊\u{fe0e}").runs[0].glyphs[0].is_emoji);
+        system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        let mut font = gpui::font("IBM Plex Sans");
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "TestColorEmoji".into(),
+            "TestSymbols".into(),
+        ]));
+        let primary = system.font_id(&font)?;
+        assert!(!shape(primary, "😊\u{fe0e}").runs[0].glyphs[0].is_emoji);
+        assert!(shape(primary, "😊").runs[0].glyphs[0].is_emoji);
+        assert!(system.font_id(&gpui::font("TestColorEmoji")).is_err());
         Ok(())
     }
 

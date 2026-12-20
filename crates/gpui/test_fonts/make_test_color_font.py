@@ -68,6 +68,20 @@ def main():
     builder.font["COLR"] = buildCOLR({"A": [("layer0", 0)]}, version=0)
     builder.save(OUT)
 
+    for family in ["TestColorEmoji", "TestSymbols"]:
+        cmap = {ord(c): "A" for c in "😊😨❤"}
+        if family == "TestSymbols":
+            cmap[ord("m")] = "space"
+            del builder.font["COLR"], builder.font["CPAL"]
+        builder.setupCharacterMap(cmap)
+        builder.setupNameTable({
+            "familyName": family,
+            "styleName": "Regular",
+            "fullName": family,
+            "psName": family,
+        })
+        builder.save(f"{family}.ttf")
+
 
 if __name__ == "__main__":
     main()
