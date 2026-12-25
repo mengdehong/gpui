@@ -1756,8 +1756,12 @@ impl MetalRenderer {
     ) -> Result<[CFRetained<CVMetalTexture>; 2]> {
         let image: &CVPixelBuffer = frame.image_buffer();
         let formats = match yuv.planes {
-            Planes::EightBit => [MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm],
-            Planes::TenBit => [MTLPixelFormat::R16Unorm, MTLPixelFormat::RG16Unorm],
+            Planes::EightBit | Planes::Yuv420p => {
+                [MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm]
+            }
+            Planes::TenBit | Planes::Yuv420p10 => {
+                [MTLPixelFormat::R16Unorm, MTLPixelFormat::RG16Unorm]
+            }
         };
         let import = |plane: usize| -> Result<CFRetained<CVMetalTexture>> {
             let mut texture = ptr::null_mut();
@@ -1803,7 +1807,7 @@ impl MetalRenderer {
                 Transfer::Bt1886 => 2.4,
                 Transfer::Gamma22 => 2.2,
                 Transfer::Srgb => 0.,
-                Transfer::Pq => unreachable!(),
+                Transfer::Pq | Transfer::Hlg => unreachable!(),
             };
             (gamma, edr.headroom.min(2.))
         } else {
@@ -2556,10 +2560,12 @@ mod tests {
                 16,
                 16,
                 match planes {
-                    Planes::EightBit => {
+                    Planes::EightBit | Planes::Yuv420p => {
                         objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                     }
-                    Planes::TenBit => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                    Planes::TenBit | Planes::Yuv420p10 => {
+                        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                    }
                 },
                 Some(attrs.as_opaque()),
                 ptr::NonNull::from(&mut buffer),
@@ -2590,8 +2596,10 @@ mod tests {
                         let code: u16 = codes[x / 4];
                         let line = base.add(row * stride);
                         match planes {
-                            Planes::EightBit => *line.add(x) = (code >> 2) as u8,
-                            Planes::TenBit => *line.cast::<u16>().add(x) = code << 6,
+                            Planes::EightBit | Planes::Yuv420p => *line.add(x) = (code >> 2) as u8,
+                            Planes::TenBit | Planes::Yuv420p10 => {
+                                *line.cast::<u16>().add(x) = code << 6
+                            }
                         }
                     }
                 }

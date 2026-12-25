@@ -6414,6 +6414,44 @@ impl Window {
             return Ok(());
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(frame) = data.video_frame() {
+            if !matches!(self.video_target(), Some(video_frame::Target::DmaBuf(_))) {
+                frame.reject_import(|| "Linux video output is unavailable".into());
+                return Ok(());
+            }
+            let content_mask = self.snapped_content_mask();
+            let bounds = self.snap_bounds(visible_bounds);
+            let uv_bounds = if visible_bounds == image_bounds {
+                [0.0, 0.0, 1.0, 1.0]
+            } else {
+                let u0 = ((visible_bounds.origin.x - image_bounds.origin.x)
+                    / image_bounds.size.width)
+                    .clamp(0.0, 1.0);
+                let v0 = ((visible_bounds.origin.y - image_bounds.origin.y)
+                    / image_bounds.size.height)
+                    .clamp(0.0, 1.0);
+                let u1 = (u0 + visible_bounds.size.width / image_bounds.size.width).clamp(u0, 1.0);
+                let v1 =
+                    (v0 + visible_bounds.size.height / image_bounds.size.height).clamp(v0, 1.0);
+                [u0, v0, u1, v1]
+            };
+            let corner_radii = corner_radii
+                .clamp_radii_for_quad_size(visible_bounds.size)
+                .scale(self.scale_factor());
+            let opacity = self.element_opacity();
+            self.next_frame.scene.insert_primitive(crate::PaintSurface {
+                order: 0,
+                bounds,
+                content_mask,
+                uv_bounds,
+                corner_radii,
+                opacity,
+                video_frame: Some(frame.clone()),
+            });
+            return Ok(());
+        }
+
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -6576,7 +6614,15 @@ impl Window {
             scene.replace_video_surface(previous, next)
         };
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        let changed = {
+            let Some(previous) = previous.video_frame() else {
+                return Ok(false);
+            };
+            scene.replace_video_surface(previous, next_frame)
+        };
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let changed = {
             let key = |image: &RenderImage| {
                 RenderImageParams {

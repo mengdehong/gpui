@@ -1517,23 +1517,56 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
 struct SurfaceParams {
     bounds: Bounds,
     content_mask: Bounds,
+    corner_radii: Corners,
+    uv_rect: vec4<f32>,
+    luma_uv_clamp: vec4<f32>,
+    chroma_uv_clamp: vec4<f32>,
+    yuv_red: vec4<f32>,
+    yuv_green: vec4<f32>,
+    yuv_blue: vec4<f32>,
+    options: vec4<f32>,
+    flags: vec4<u32>,
 }
 
 @group(1) @binding(0) var<uniform> surface_locals: SurfaceParams;
 @group(1) @binding(1) var t_y: texture_2d<f32>;
 @group(1) @binding(2) var t_cb_cr: texture_2d<f32>;
-@group(1) @binding(3) var s_surface: sampler;
-
-const ycbcr_to_RGB = mat4x4<f32>(
-    vec4<f32>( 1.0000f,  1.0000f,  1.0000f, 0.0),
-    vec4<f32>( 0.0000f, -0.3441f,  1.7720f, 0.0),
-    vec4<f32>( 1.4020f, -0.7141f,  0.0000f, 0.0),
-    vec4<f32>(-0.7010f,  0.5291f, -0.8860f, 1.0),
-);
+@group(1) @binding(3) var t_v: texture_2d<f32>;
+@group(1) @binding(4) var t_tone_lut: texture_3d<f32>;
+@group(1) @binding(5) var s_surface: sampler;
 
 struct SurfaceVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) texture_position: vec2<f32>,
+}
+
+fn hlg_inverse_oetf(e: f32) -> f32 {
+    if e <= 0.5 {
+        return e * e / 3.0;
+    }
+    return (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+
+fn hlg_to_linear_bt2020(rgb: vec3<f32>) -> vec3<f32> {
+    let scene = vec3<f32>(
+        hlg_inverse_oetf(rgb.r),
+        hlg_inverse_oetf(rgb.g),
+        hlg_inverse_oetf(rgb.b),
+    );
+    let luma = max(dot(scene, vec3<f32>(0.2627, 0.6780, 0.0593)), 0.0);
+    if luma <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let gain = pow(luma, 0.2) * (1000.0 / 203.0);
+    return scene * gain;
+}
+
+fn linear_bt2020_to_pq(bt2020: vec3<f32>) -> vec3<f32> {
+    let p = pow(saturate(bt2020 * (203.0 / 10000.0)), vec3<f32>(2610.0 / 16384.0));
+    return pow(
+        (3424.0 / 4096.0 + (2413.0 / 128.0) * p) / (1.0 + (2392.0 / 128.0) * p),
+        vec3<f32>(2523.0 / 32.0),
+    );
 }
 
 @vertex
@@ -1543,17 +1576,77 @@ fn vs_surface(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
     var out = SurfaceVarying();
     let clipped = clip_to_mask(unit_vertex, surface_locals.bounds, surface_locals.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    // The whole texture is copied, so sample at the vertex's position within the unclipped bounds.
-    out.texture_position = clipped.unit_vertex;
+    out.texture_position = mix(
+        surface_locals.uv_rect.xy,
+        surface_locals.uv_rect.zw,
+        clipped.unit_vertex,
+    );
     return out;
 }
 
 @fragment
 fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
-    let y_cb_cr = vec4<f32>(
-        textureSampleLevel(t_y, s_surface, input.texture_position, 0.0).r,
-        textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0).rg,
-        1.0);
+    let mode = surface_locals.flags.x;
+    var video_range = surface_locals.flags.y;
+    let transfer = surface_locals.flags.z;
+    let use_lut = surface_locals.flags.w;
 
-    return ycbcr_to_RGB * y_cb_cr;
+    let luma_uv = clamp(
+        input.texture_position,
+        surface_locals.luma_uv_clamp.xy,
+        surface_locals.luma_uv_clamp.zw,
+    );
+    var rgb: vec3<f32>;
+    if mode == 0u {
+        rgb = textureSampleLevel(t_y, s_surface, luma_uv, 0.0).rgb;
+    } else {
+        let chroma_uv = clamp(
+            input.texture_position - surface_locals.options.xy,
+            surface_locals.chroma_uv_clamp.xy,
+            surface_locals.chroma_uv_clamp.zw,
+        );
+        let y = textureSampleLevel(t_y, s_surface, luma_uv, 0.0).r;
+        var cbcr: vec2<f32>;
+        if mode == 1u {
+            cbcr = textureSampleLevel(t_cb_cr, s_surface, chroma_uv, 0.0).rg;
+        } else {
+            cbcr = vec2<f32>(
+                textureSampleLevel(t_cb_cr, s_surface, chroma_uv, 0.0).r,
+                textureSampleLevel(t_v, s_surface, chroma_uv, 0.0).r,
+            );
+        }
+        let signal = vec4<f32>(y, cbcr, 1.0);
+        rgb = vec3<f32>(
+            dot(surface_locals.yuv_red, signal),
+            dot(surface_locals.yuv_green, signal),
+            dot(surface_locals.yuv_blue, signal),
+        );
+    }
+
+    if use_lut != 0u {
+        let edge = surface_locals.options.w;
+        let coord = (saturate(rgb) * (edge - 1.0) + 0.5) / edge;
+        rgb = textureSampleLevel(t_tone_lut, s_surface, coord, 0.0).rgb;
+        video_range = 0u;
+    } else if transfer == 2u {
+        let bt2020 = hlg_to_linear_bt2020(saturate(rgb));
+        rgb = linear_bt2020_to_pq(bt2020);
+        video_range = 1u;
+    } else if transfer == 1u {
+        rgb = saturate(rgb);
+        video_range = 1u;
+    } else if mode != 0u || video_range != 1u {
+        rgb = saturate(rgb);
+    }
+
+    var alpha = surface_locals.options.z;
+    if has_rounded_corners(surface_locals.corner_radii) {
+        let distance = quad_sdf(
+            input.position.xy,
+            surface_locals.bounds,
+            surface_locals.corner_radii,
+        );
+        alpha *= saturate(0.5 - distance);
+    }
+    return blend_output(vec4<f32>(rgb, 1.0), alpha, video_range);
 }

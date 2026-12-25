@@ -77,11 +77,12 @@ struct DepthTexture {
     view: wgpu::TextureView,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct PodBounds {
-    origin: [f32; 2],
-    size: [f32; 2],
+pub(crate) struct PodBounds {
+    pub(crate) origin: [f32; 2],
+    pub(crate) size: [f32; 2],
 }
 
 impl From<Bounds<ScaledPixels>> for PodBounds {
@@ -93,11 +94,21 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct SurfaceParams {
-    bounds: PodBounds,
-    content_mask: PodBounds,
+pub(crate) struct SurfaceParams {
+    pub(crate) bounds: PodBounds,
+    pub(crate) content_mask: PodBounds,
+    pub(crate) corner_radii: [f32; 4],
+    pub(crate) uv_rect: [f32; 4],
+    pub(crate) luma_uv_clamp: [f32; 4],
+    pub(crate) chroma_uv_clamp: [f32; 4],
+    pub(crate) yuv_red: [f32; 4],
+    pub(crate) yuv_green: [f32; 4],
+    pub(crate) yuv_blue: [f32; 4],
+    pub(crate) options: [f32; 4],
+    pub(crate) flags: [u32; 4],
 }
 
 #[repr(C)]
@@ -795,6 +806,26 @@ impl WgpuRendererCore {
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
@@ -1261,7 +1292,12 @@ impl WgpuRenderer {
 
         #[cfg(target_os = "linux")]
         if let Some(hdr) = self.hdr_format {
-            let requested = scene.polychrome_sprites.iter().any(|sprite| {
+            let requested = scene.surfaces.iter().any(|surface| {
+                surface
+                    .video_frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.video_range() != video_frame::VideoRange::Sdr)
+            }) || scene.polychrome_sprites.iter().any(|sprite| {
                 sprite.tile.texture_id.kind == gpui::AtlasTextureKind::Video
                     && sprite.tile.tile_id.0 != 0
             });
@@ -1650,12 +1686,12 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         #[cfg(target_os = "linux")]
-        let mut video_uses = SmallVec::new();
-        self.prepare_texture_bind_groups(
-            scene,
-            #[cfg(target_os = "linux")]
-            &mut video_uses,
+        let prepared_video = self.atlas.prepare_video_surfaces(
+            &self.resources().bind_group_layouts.surfaces,
+            &scene.surfaces,
+            self.output_encoding,
         );
+        self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1810,9 +1846,20 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        #[cfg(target_os = "linux")]
+                        if let Some(prepared) = &prepared_video {
+                            pass.set_pipeline(&self.resources().pipelines.surfaces);
+                            for surface_index in range {
+                                if let Some(bind_group) = prepared.draw_for(surface_index) {
+                                    pass.set_bind_group(1, bind_group, &[]);
+                                    pass.draw(0..4, 0..1);
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = range;
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1822,14 +1869,35 @@ impl WgpuRendererCore {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        {
+            let mut command_buffers = SmallVec::<[wgpu::CommandBuffer; 3]>::new();
+            if let Some(prepared) = &prepared_video
+                && let Some(acquire) = self.atlas.record_video_acquire(prepared)?
+            {
+                command_buffers.push(acquire);
+            }
+            command_buffers.push(encoder.finish());
+            if let Some(prepared) = &prepared_video
+                && let Some(release) = self.atlas.record_video_release(prepared)?
+            {
+                command_buffers.push(release);
+            }
+            if let Some(prepared) = &prepared_video {
+                self.atlas.stage_video_semaphores(prepared);
+            }
+            let submission = self.resources().queue.submit(command_buffers);
+            if let Some(prepared) = prepared_video {
+                self.atlas
+                    .finish_video_submission(submission.is_some(), prepared);
+            }
+            submission.context("frame submission did not start")?;
+        }
+        #[cfg(not(target_os = "linux"))]
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()))
             .context("frame submission did not start")?;
-        #[cfg(target_os = "linux")]
-        if !video_uses.is_empty() {
-            self.atlas.retain_video_frames(video_uses);
-        }
         Ok(())
     }
 
@@ -1933,11 +2001,7 @@ impl WgpuRendererCore {
             })
     }
 
-    fn prepare_texture_bind_groups(
-        &mut self,
-        scene: &Scene,
-        #[cfg(target_os = "linux")] video_uses: &mut SmallVec<[video_frame::linux::GpuUse; 1]>,
-    ) {
+    fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
         let mut texture_ids = SmallVec::<[AtlasTextureId; 8]>::new();
         for batch in scene.batches() {
             let texture_id = match batch {
@@ -1962,10 +2026,6 @@ impl WgpuRendererCore {
                     .remove(&texture_id);
                 continue;
             };
-            #[cfg(target_os = "linux")]
-            if let Some(frame) = texture_info.shared_frame {
-                video_uses.push(frame.gpu_use());
-            }
             let is_current = self
                 .resources()
                 .atlas_texture_bind_groups

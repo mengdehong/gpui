@@ -71,6 +71,7 @@ impl Frame {
         }
         let supported = match color.transfer {
             Transfer::Pq => planes == Planes::TenBit && color.primaries == Primaries::Bt2020,
+            Transfer::Hlg => false,
             Transfer::Bt1886 | Transfer::Srgb | Transfer::Gamma22 => {
                 color.primaries != Primaries::Bt2020
             }
@@ -235,8 +236,8 @@ impl Plane<'_> {
         let component = x * channels + channel;
         let row = y * self.stride;
         let value = match depth {
-            Planes::EightBit => f32::from(self.data[row + component]),
-            Planes::TenBit => f32::from(u16::from_ne_bytes([
+            Planes::EightBit | Planes::Yuv420p => f32::from(self.data[row + component]),
+            Planes::TenBit | Planes::Yuv420p10 => f32::from(u16::from_ne_bytes([
                 self.data[row + 2 * component],
                 self.data[row + 2 * component + 1],
             ])),
