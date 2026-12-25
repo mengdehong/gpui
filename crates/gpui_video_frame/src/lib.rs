@@ -124,6 +124,13 @@ impl SharedFrame {
             Self::Decoded(frame) => frame.range,
         }
     }
+
+    #[cfg(target_os = "windows")]
+    pub fn video_range(&self) -> VideoRange {
+        match self {
+            Self::D3d11(frame) => frame.presentation.range,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
