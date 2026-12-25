@@ -13,6 +13,7 @@ image = { version = "0.25.1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 drm-fourcc = "2.2"
+smallvec = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { workspace = true, features = ["CFBase"] }

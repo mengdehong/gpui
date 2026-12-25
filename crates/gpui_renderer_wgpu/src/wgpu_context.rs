@@ -167,6 +167,7 @@ impl WgpuContext {
         let device_id_filter = Self::device_id_filter();
         let prefer_niri_gl = cfg!(target_os = "linux")
             && matches!(window, Some(RawWindowHandle::Wayland(_)))
+            && std::env::var("GPUI_PREFER_NIRI_GL").is_ok_and(|value| value == "1")
             && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
                 desktop
                     .split(':')
@@ -454,6 +455,13 @@ impl WgpuContext {
             .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
 
         let mut required_features = wgpu::Features::empty();
+        #[cfg(target_os = "linux")]
+        {
+            required_features |= adapter.features()
+                & (wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+                    | wgpu::Features::TEXTURE_FORMAT_NV12
+                    | wgpu::Features::TEXTURE_FORMAT_P010);
+        }
         // Lets benchmarks measure frames on the GPU when the adapter supports it.
         #[cfg(feature = "bench-support")]
         {

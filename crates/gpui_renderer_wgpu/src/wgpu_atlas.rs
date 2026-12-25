@@ -15,7 +15,7 @@ use std::{
 
 use crate::WgpuContext;
 #[cfg(target_os = "linux")]
-use crate::wgpu_video::VideoAtlas;
+use crate::wgpu_video::{PreparedVideoFrame, VideoAtlas};
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -85,8 +85,6 @@ pub struct WgpuTextureInfo {
     pub view: wgpu::TextureView,
     /// Distinguishes new textures that reuse an [`AtlasTextureId`].
     pub generation: u64,
-    #[cfg(target_os = "linux")]
-    pub(crate) shared_frame: Option<Arc<video_frame::linux::Frame>>,
 }
 
 impl WgpuAtlas {
@@ -254,21 +252,10 @@ impl WgpuAtlas {
     /// those sprites rather than assume the texture exists.
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
         let lock = self.state.lock();
-        #[cfg(target_os = "linux")]
-        if id.kind == AtlasTextureKind::Video {
-            let (view, shared_frame) = lock.backend.video.as_ref()?.texture(id)?;
-            return Some(WgpuTextureInfo {
-                view,
-                generation: u64::from(id.index),
-                shared_frame,
-            });
-        }
         let texture = lock.backend.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
             generation: texture.generation,
-            #[cfg(target_os = "linux")]
-            shared_frame: None,
         })
     }
 
@@ -280,10 +267,64 @@ impl WgpuAtlas {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn retain_video_frames(&self, frames: impl Send + 'static) {
+    pub(crate) fn prepare_video_surfaces(
+        &self,
+        surface_layout: &wgpu::BindGroupLayout,
+        surfaces: &[gpui::PaintSurface],
+        output_encoding: u32,
+    ) -> Option<PreparedVideoFrame> {
+        if surfaces.is_empty() {
+            return None;
+        }
+        let mut lock = self.state.lock();
+        let backend = &mut lock.backend;
+        let device = backend.device.clone();
+        let queue = backend.queue.clone();
+        let video = backend.video.as_mut()?;
+        let prepared = video.prepare_surfaces(&device, &queue, surface_layout, surfaces, output_encoding);
+        Some(prepared)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_video_acquire(
+        &self,
+        prepared: &PreparedVideoFrame,
+    ) -> Result<Option<wgpu::CommandBuffer>> {
+        let lock = self.state.lock();
+        let Some(video) = &lock.backend.video else {
+            return Ok(None);
+        };
+        video.record_acquire(&lock.backend.device, prepared)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_video_release(
+        &self,
+        prepared: &PreparedVideoFrame,
+    ) -> Result<Option<wgpu::CommandBuffer>> {
+        let lock = self.state.lock();
+        let Some(video) = &lock.backend.video else {
+            return Ok(None);
+        };
+        video.record_release(&lock.backend.device, prepared)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stage_video_semaphores(&self, prepared: &PreparedVideoFrame) {
         let lock = self.state.lock();
         if let Some(video) = &lock.backend.video {
-            video.retain_until_complete(&lock.backend.queue, frames);
+            video.stage_semaphores(&lock.backend.queue, prepared);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finish_video_submission(&self, submitted: bool, prepared: PreparedVideoFrame) {
+        let mut lock = self.state.lock();
+        let backend = &mut lock.backend;
+        let device = backend.device.clone();
+        let queue = backend.queue.clone();
+        if let Some(video) = &mut backend.video {
+            video.finish_submission(&device, &queue, submitted, prepared);
         }
     }
 
@@ -406,19 +447,10 @@ impl PlatformAtlas for WgpuAtlas {
     #[cfg(target_os = "linux")]
     fn get_or_insert_video_frame(
         &self,
-        key: AtlasKey,
-        frame: video_frame::SharedFrame,
+        _key: AtlasKey,
+        _frame: video_frame::SharedFrame,
     ) -> Result<Option<AtlasTile>> {
-        let video_frame::SharedFrame::DmaBuf(frame) = frame;
-        self.state
-            .lock()
-            .get_or_insert_with_backend(key, |backend, _| {
-                backend
-                    .video
-                    .as_mut()
-                    .context("当前渲染设备无法显示共享视频画面")?
-                    .insert(&backend.device, &backend.queue, frame)
-            })
+        Ok(None)
     }
 }
 

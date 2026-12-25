@@ -6414,6 +6414,32 @@ impl Window {
             return Ok(());
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(frame) = data.video_frame() {
+            if !matches!(self.video_target(), Some(video_frame::Target::DmaBuf(_))) {
+                frame.reject_import(|| "Linux video output is unavailable".into());
+                return Ok(());
+            }
+            let mut content_mask = self.snapped_content_mask();
+            content_mask.bounds = content_mask
+                .bounds
+                .intersect(&self.snap_bounds(visible_bounds));
+            let bounds = self.snap_bounds(image_bounds);
+            let corner_radii = corner_radii
+                .clamp_radii_for_quad_size(visible_bounds.size)
+                .scale(self.scale_factor());
+            let opacity = self.element_opacity();
+            self.next_frame.scene.insert_primitive(crate::PaintSurface {
+                order: 0,
+                bounds,
+                content_mask,
+                corner_radii,
+                opacity,
+                video_frame: Some(frame.clone()),
+            });
+            return Ok(());
+        }
+
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -6576,7 +6602,15 @@ impl Window {
             scene.replace_video_surface(previous, next)
         };
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        let changed = {
+            let Some(previous) = previous.video_frame() else {
+                return Ok(false);
+            };
+            scene.replace_video_surface(previous, next_frame)
+        };
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let changed = {
             let key = |image: &RenderImage| {
                 RenderImageParams {

@@ -144,21 +144,33 @@ impl Scene {
         self.paint_operations.len()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn replace_video_surface(
         &mut self,
-        previous: &std::sync::Arc<video_frame::macos::Frame>,
-        next: &std::sync::Arc<video_frame::macos::Frame>,
+        #[cfg(target_os = "macos")] previous: &std::sync::Arc<video_frame::macos::Frame>,
+        #[cfg(target_os = "macos")] next: &std::sync::Arc<video_frame::macos::Frame>,
+        #[cfg(target_os = "linux")] previous: &video_frame::SharedFrame,
+        #[cfg(target_os = "linux")] next: &video_frame::SharedFrame,
     ) -> bool {
         self.prepare_raster_layers();
         let mut changed = false;
         let mut replace = |surface: &mut PaintSurface| {
+            #[cfg(target_os = "macos")]
             if surface
                 .video_frame
                 .as_ref()
                 .is_some_and(|frame| std::sync::Arc::ptr_eq(frame, previous))
             {
                 surface.image_buffer = next.image_buffer().clone();
+                surface.video_frame = Some(next.clone());
+                changed = true;
+            }
+            #[cfg(target_os = "linux")]
+            if surface
+                .video_frame
+                .as_ref()
+                .is_some_and(|frame| frame.ptr_eq(previous))
+            {
                 surface.video_frame = Some(next.clone());
                 changed = true;
             }
@@ -202,7 +214,7 @@ impl Scene {
         })
     }
 
-    #[cfg(any(test, not(target_os = "macos")))]
+    #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
     pub(crate) fn replace_video_tile(&mut self, previous: AtlasTile, next: AtlasTile) {
         self.prepare_raster_layers();
         let replace = |sprite: &mut PolychromeSprite| {
@@ -375,7 +387,7 @@ impl Scene {
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
             self.push_primitive(&primitive, order);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if kind == PrimitiveKind::Surface {
             self.video_operations.push(self.paint_operations.len());
         }
@@ -1509,10 +1521,16 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    #[cfg(target_os = "linux")]
+    pub corner_radii: Corners<ScaledPixels>,
+    #[cfg(target_os = "linux")]
+    pub opacity: f32,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
     #[cfg(target_os = "macos")]
     pub video_frame: Option<std::sync::Arc<video_frame::macos::Frame>>,
+    #[cfg(target_os = "linux")]
+    pub video_frame: Option<video_frame::SharedFrame>,
 }
 
 impl From<PaintSurface> for Primitive {

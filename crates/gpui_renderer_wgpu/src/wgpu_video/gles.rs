@@ -10,7 +10,7 @@ use std::{
     path::Path,
     ptr,
 };
-use video_frame::linux::{Buffer, Frame, Target};
+use video_frame::linux::{Buffer, BufferFormat, ExternalMemory, Frame, Target};
 use wgpu::hal::{self, api::Gles, gles::AdapterContext};
 
 use super::{FORMAT, VideoImports, video_texture_extent};
@@ -223,20 +223,39 @@ impl EglInterop {
             },
             Target {
                 render_node,
+                device_uuid: renderer_uuid,
+                vendor_id: 0,
                 hdr: false,
+                direct_yuv: false,
+                ten_bit_yuv: false,
+                opaque_fd: false,
+                rgba16f: false,
+                export_sync_fd: false,
             },
         ))
     }
 
     fn import(&self, context: &AdapterContext, buffer: &Buffer) -> Result<glow::NativeTexture> {
+        let ExternalMemory::DmaBuf {
+            modifier,
+            stride,
+            offset,
+        } = buffer.memory
+        else {
+            anyhow::bail!("EGL 仅支持 DMA-BUF 视频缓冲区");
+        };
+        ensure!(
+            buffer.format == BufferFormat::Rgba8Unorm,
+            "EGL 仅支持 8-bit RGBA 视频缓冲区"
+        );
         let display = context
             .raw_display()
             .context("EGL display 已失效")?
             .as_ptr();
-        let offset = i32::try_from(buffer.offset).context("DMA-BUF 视频偏移超出 EGL 范围")?;
-        let stride = i32::try_from(buffer.stride).context("DMA-BUF 视频行跨度超出 EGL 范围")?;
+        let offset = i32::try_from(offset).context("DMA-BUF 视频偏移超出 EGL 范围")?;
+        let stride_i32 = i32::try_from(stride).context("DMA-BUF 视频行跨度超出 EGL 范围")?;
         ensure!(
-            buffer.stride / 4 >= buffer.width,
+            stride / 4 >= buffer.width,
             "DMA-BUF 视频行跨度小于画面宽度"
         );
         let attributes = [
@@ -251,11 +270,11 @@ impl EglInterop {
             EGL_DMA_BUF_PLANE0_OFFSET_EXT,
             offset,
             EGL_DMA_BUF_PLANE0_PITCH_EXT,
-            stride,
+            stride_i32,
             EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
-            Buffer::MODIFIER as i32,
+            modifier as i32,
             EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
-            (Buffer::MODIFIER >> 32) as i32,
+            (modifier >> 32) as i32,
             EGL_NONE,
         ];
         let gl = context.lock();
@@ -299,11 +318,14 @@ impl EglInterop {
     }
 
     fn wait_for_frame(&self, context: &AdapterContext, frame: &Frame) -> Result<()> {
+        let Some(fd) = frame.clone_pending_ready() else {
+            return Ok(());
+        };
+        let fd = fd.context("复制 EGL 视频帧同步文件")?;
         let display = context
             .raw_display()
             .context("EGL display 已失效")?
             .as_ptr();
-        let fd = frame.ready.try_clone().context("复制 EGL 视频帧同步文件")?;
         let _guard = context.lock();
         let attributes = [EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd.into_raw_fd(), EGL_NONE];
         let sync = unsafe {
@@ -398,6 +420,7 @@ impl GlesVideo {
         })?;
         let hal_device = unsafe { device.as_hal::<Gles>() }.context("视频设备不是 EGL 设备")?;
         self.egl.wait_for_frame(hal_device.context(), frame)?;
+        frame.mark_ready_consumed();
         Ok(view)
     }
 }
