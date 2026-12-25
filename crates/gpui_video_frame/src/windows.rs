@@ -12,10 +12,10 @@ use windows::{
         Graphics::{
             Direct3D11::{
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_FENCE_FLAG_SHARED,
-                D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Device1,
-                ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
-                ID3D11ShaderResourceView, ID3D11Texture2D,
+                D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+                D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext,
+                ID3D11DeviceContext4, ID3D11Fence, ID3D11ShaderResourceView, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
@@ -30,6 +30,7 @@ use windows::{
 use crate::{ImportFeedback, Presentation};
 
 const FRAME_KEY: u64 = 0;
+const ACQUIRE_TIMEOUT_MS: u32 = 250;
 
 #[derive(Clone)]
 pub struct Target(ID3D11Device, Arc<AtomicBool>);
@@ -107,12 +108,14 @@ impl Slot {
     ) -> Result<Self> {
         let producer5 = device.cast::<ID3D11Device5>()?;
         let consumer5 = target.0.cast::<ID3D11Device5>()?;
+        let _ = unsafe { device.GetImmediateContext()? }.cast::<ID3D11DeviceContext4>()?;
+        let _ = unsafe { target.0.GetImmediateContext()? }.cast::<ID3D11DeviceContext4>()?;
         let (producer_ready, consumer_ready) = create_shared_fence_pair(&producer5, &consumer5)?;
         let (consumer_release, producer_release) =
             create_shared_fence_pair(&consumer5, &producer5)?;
 
         let mut desc = texture_desc_with_bit_depth(size, ten_bit);
-        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32;
+        desc.MiscFlags = (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE).0 as u32;
         let shared = create_texture(device, &desc)?;
         let (consumer_texture, consumer_srv) = open_shared_srv(&shared, &target.0)?;
 
@@ -387,8 +390,13 @@ fn open_shared_srv(
 }
 
 fn acquire(mutex: &IDXGIKeyedMutex) -> Result<()> {
-    let status =
-        unsafe { (Interface::vtable(mutex).AcquireSync)(Interface::as_raw(mutex), FRAME_KEY, 0) };
+    let status = unsafe {
+        (Interface::vtable(mutex).AcquireSync)(
+            Interface::as_raw(mutex),
+            FRAME_KEY,
+            ACQUIRE_TIMEOUT_MS,
+        )
+    };
     match status {
         S_OK => Ok(()),
         status if status.0 == WAIT_TIMEOUT.0 as i32 => {

@@ -697,8 +697,15 @@ impl D3D11Renderer {
             "render_to_image unavailable while recovering from a lost device"
         );
         self.resize_output(self.width, self.height, false)?;
-        self.render(scene, clear_color(background_appearance))?;
-        self.read_render_target()
+        let result = self
+            .render(scene, clear_color(background_appearance))
+            .and_then(|()| self.read_render_target());
+        if result.is_err()
+            && let Some(devices) = &self.devices
+        {
+            unsafe { devices.device_context.Flush() };
+        }
+        result
     }
 
     /// Copies the render target into a CPU-readable texture and returns it as RGBA.
