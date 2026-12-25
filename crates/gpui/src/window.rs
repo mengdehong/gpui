@@ -6420,11 +6420,22 @@ impl Window {
                 frame.reject_import(|| "Linux video output is unavailable".into());
                 return Ok(());
             }
-            let mut content_mask = self.snapped_content_mask();
-            content_mask.bounds = content_mask
-                .bounds
-                .intersect(&self.snap_bounds(visible_bounds));
-            let bounds = self.snap_bounds(image_bounds);
+            let content_mask = self.snapped_content_mask();
+            let bounds = self.snap_bounds(visible_bounds);
+            let uv_bounds = if visible_bounds == image_bounds {
+                [0.0, 0.0, 1.0, 1.0]
+            } else {
+                let u0 = ((visible_bounds.origin.x - image_bounds.origin.x)
+                    / image_bounds.size.width)
+                    .clamp(0.0, 1.0);
+                let v0 = ((visible_bounds.origin.y - image_bounds.origin.y)
+                    / image_bounds.size.height)
+                    .clamp(0.0, 1.0);
+                let u1 = (u0 + visible_bounds.size.width / image_bounds.size.width).clamp(u0, 1.0);
+                let v1 =
+                    (v0 + visible_bounds.size.height / image_bounds.size.height).clamp(v0, 1.0);
+                [u0, v0, u1, v1]
+            };
             let corner_radii = corner_radii
                 .clamp_radii_for_quad_size(visible_bounds.size)
                 .scale(self.scale_factor());
@@ -6433,6 +6444,7 @@ impl Window {
                 order: 0,
                 bounds,
                 content_mask,
+                uv_bounds,
                 corner_radii,
                 opacity,
                 video_frame: Some(frame.clone()),

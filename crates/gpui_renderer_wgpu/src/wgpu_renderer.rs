@@ -77,6 +77,7 @@ struct DepthTexture {
     view: wgpu::TextureView,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct PodBounds {
@@ -93,6 +94,7 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct SurfaceParams {

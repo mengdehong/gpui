@@ -412,6 +412,7 @@ impl VideoAtlas {
                 Ok(completions) => self.completions.insert(completions),
                 Err(error) => {
                     log::debug!("初始化视频完成回收器失败: {error:#}");
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
                     return;
                 }
             },
@@ -471,16 +472,6 @@ impl VideoAtlas {
 
         let bind_group = match source {
             DecodedSourceKind::DmaBuf(dma_surface) => {
-                if let Some(ready_res) = decoded.clone_pending_ready() {
-                    let ready_fd = ready_res.context("复制解码视频同步文件")?;
-                    if let VideoBackend::Vulkan(backend) = &self.backend {
-                        let sem = backend.import_wait_semaphore(ready_fd)?;
-                        prepared.wait_semaphores.push(sem);
-                    }
-                    prepared
-                        .consumed
-                        .push(SharedFrame::Decoded(decoded.clone()));
-                }
                 let lut_view = self
                     .hdr_lut
                     .as_ref()
@@ -494,34 +485,50 @@ impl VideoAtlas {
                 let VideoBackend::Vulkan(backend) = &mut self.backend else {
                     unreachable!();
                 };
-                let cached = backend.get_or_import_yuv(dma_surface)?;
-                for &img in &cached.images {
+                let (cached_images, bind_group) = {
+                    let cached = backend.get_or_import_yuv(dma_surface)?;
+                    let bg_key = (slot, if use_lut { lut_gen } else { 0 });
+                    let bind_group = if let Some((_, bg)) =
+                        cached.bind_groups.iter().find(|(k, _)| *k == bg_key)
+                    {
+                        bg.clone()
+                    } else {
+                        let bg = create_surface_bind_group(
+                            device,
+                            surface_layout,
+                            uniform,
+                            &cached.y_view,
+                            &cached.uv_view,
+                            dummy_v,
+                            lut_view,
+                            sampler,
+                        );
+                        if cached.bind_groups.len() >= 2 {
+                            cached.bind_groups.remove(0);
+                        }
+                        cached.bind_groups.push((bg_key, bg.clone()));
+                        bg
+                    };
+                    (cached.images.clone(), bind_group)
+                };
+                let wait_sem = if let Some(ready_res) = decoded.clone_pending_ready() {
+                    let ready_fd = ready_res.context("复制解码视频同步文件")?;
+                    Some(backend.import_wait_semaphore(ready_fd)?)
+                } else {
+                    None
+                };
+
+                for img in cached_images {
                     if !prepared.external_images.contains(&img) {
                         prepared.external_images.push(img);
                     }
                 }
-                let bg_key = (slot, if use_lut { lut_gen } else { 0 });
-                let bind_group = if let Some((_, bg)) =
-                    cached.bind_groups.iter().find(|(k, _)| *k == bg_key)
-                {
-                    bg.clone()
-                } else {
-                    let bg = create_surface_bind_group(
-                        device,
-                        surface_layout,
-                        uniform,
-                        &cached.y_view,
-                        &cached.uv_view,
-                        dummy_v,
-                        lut_view,
-                        sampler,
-                    );
-                    if cached.bind_groups.len() >= 2 {
-                        cached.bind_groups.remove(0);
-                    }
-                    cached.bind_groups.push((bg_key, bg.clone()));
-                    bg
-                };
+                if let Some(sem) = wait_sem {
+                    prepared.wait_semaphores.push(sem);
+                    prepared
+                        .consumed
+                        .push(SharedFrame::Decoded(decoded.clone()));
+                }
                 if !prepared
                     .path_a_dmabufs
                     .iter()
@@ -614,37 +621,45 @@ impl VideoAtlas {
 
         let bind_group = match &mut self.backend {
             VideoBackend::Vulkan(backend) => {
-                if let Some(ready_res) = frame.clone_pending_ready() {
+                let (cached_image, bg) = {
+                    let cached = backend.get_or_import_rgb(&frame.buffer)?;
+                    let bg = if let Some((_, bg)) =
+                        cached.bind_groups.iter().find(|(k, _)| *k == bg_key)
+                    {
+                        bg.clone()
+                    } else {
+                        let bg = create_surface_bind_group(
+                            device,
+                            surface_layout,
+                            uniform,
+                            &cached.view,
+                            dummy_2d,
+                            dummy_2d,
+                            lut_view,
+                            sampler,
+                        );
+                        if cached.bind_groups.len() >= 2 {
+                            cached.bind_groups.remove(0);
+                        }
+                        cached.bind_groups.push((bg_key, bg.clone()));
+                        bg
+                    };
+                    (cached.image, bg)
+                };
+                let wait_sem = if let Some(ready_res) = frame.clone_pending_ready() {
                     let ready_fd = ready_res.context("复制共享视频帧同步文件")?;
-                    let sem = backend.import_wait_semaphore(ready_fd)?;
+                    Some(backend.import_wait_semaphore(ready_fd)?)
+                } else {
+                    None
+                };
+
+                if !prepared.external_images.contains(&cached_image) {
+                    prepared.external_images.push(cached_image);
+                }
+                if let Some(sem) = wait_sem {
                     prepared.wait_semaphores.push(sem);
                     prepared.consumed.push(SharedFrame::DmaBuf(frame.clone()));
                 }
-                let cached = backend.get_or_import_rgb(&frame.buffer)?;
-                if !prepared.external_images.contains(&cached.image) {
-                    prepared.external_images.push(cached.image);
-                }
-                let bg = if let Some((_, bg)) =
-                    cached.bind_groups.iter().find(|(k, _)| *k == bg_key)
-                {
-                    bg.clone()
-                } else {
-                    let bg = create_surface_bind_group(
-                        device,
-                        surface_layout,
-                        uniform,
-                        &cached.view,
-                        dummy_2d,
-                        dummy_2d,
-                        lut_view,
-                        sampler,
-                    );
-                    if cached.bind_groups.len() >= 2 {
-                        cached.bind_groups.remove(0);
-                    }
-                    cached.bind_groups.push((bg_key, bg.clone()));
-                    bg
-                };
                 if !prepared
                     .path_b_buffers
                     .iter()
@@ -954,10 +969,23 @@ fn build_surface_params(
     let u_max = (vx + vw) / cw;
     let v_min = vy / ch;
     let v_max = (vy + vh) / ch;
+    let [cu0, cv0, cu1, cv1] = surface.uv_bounds;
+    let du = u_max - u_min;
+    let dv = v_max - v_min;
     let uv_rect = if mirrored {
-        [u_max, v_min, u_min, v_max]
+        [
+            u_max - cu0 * du,
+            v_min + cv0 * dv,
+            u_max - cu1 * du,
+            v_min + cv1 * dv,
+        ]
     } else {
-        [u_min, v_min, u_max, v_max]
+        [
+            u_min + cu0 * du,
+            v_min + cv0 * dv,
+            u_min + cu1 * du,
+            v_min + cv1 * dv,
+        ]
     };
 
     let luma_u0 = (vx + 0.5) / cw;

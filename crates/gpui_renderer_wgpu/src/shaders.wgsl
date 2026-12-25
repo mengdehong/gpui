@@ -1632,6 +1632,9 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
         let bt2020 = hlg_to_linear_bt2020(saturate(rgb));
         rgb = linear_bt2020_to_pq(bt2020);
         video_range = 1u;
+    } else if transfer == 1u {
+        rgb = saturate(rgb);
+        video_range = 1u;
     } else if mode != 0u || video_range != 1u {
         rgb = saturate(rgb);
     }

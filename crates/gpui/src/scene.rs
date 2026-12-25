@@ -1522,6 +1522,8 @@ pub struct PaintSurface {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(target_os = "linux")]
+    pub uv_bounds: [f32; 4],
+    #[cfg(target_os = "linux")]
     pub corner_radii: Corners<ScaledPixels>,
     #[cfg(target_os = "linux")]
     pub opacity: f32,
