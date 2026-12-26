@@ -1141,9 +1141,16 @@ impl PrepaintStateIndex {
 }
 
 impl PaintIndex {
-    fn rebase(&mut self, old: &Self, new: &Self) {
-        self.scene_index = new.scene_index + (self.scene_index - old.scene_index);
-        self.regions_index = new.regions_index + (self.regions_index - old.regions_index);
+    fn rebase(
+        &mut self,
+        old: &Self,
+        new: &Self,
+        scene_map: &crate::ReplayMap,
+        dropped_regions: &[usize],
+    ) {
+        self.scene_index = scene_map.map(self.scene_index, old.scene_index, new.scene_index);
+        let dropped = dropped_regions.partition_point(|&index| index < self.regions_index);
+        self.regions_index = new.regions_index + (self.regions_index - old.regions_index) - dropped;
         #[cfg(any(test, feature = "test-support"))]
         {
             self.debug_bounds_index =
@@ -1545,6 +1552,7 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+const MAX_OUTLINED_GLYPH_CACHE_ENTRIES: usize = 4_096;
 
 #[derive(Clone, Copy)]
 struct CachedGlyph {
@@ -1559,17 +1567,73 @@ struct CachedGlyph {
 /// atlas was cleared or glyph tiles were removed.
 struct WindowGlyphCache {
     entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
+    outlined: FxHashMap<crate::OutlinedGlyphParams, Option<(Point<DevicePixels>, AtlasTile)>>,
+    outlined_order: std::collections::VecDeque<crate::OutlinedGlyphParams>,
 }
 
 impl WindowGlyphCache {
     fn new() -> Self {
         Self {
             entries: FxHashMap::default(),
+            outlined: FxHashMap::default(),
+            outlined_order: std::collections::VecDeque::new(),
         }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.outlined.clear();
+        self.outlined_order.clear();
+    }
+
+    fn trim_outlined(&mut self, sprite_atlas: &Arc<dyn PlatformAtlas>) {
+        while self.outlined.len() > MAX_OUTLINED_GLYPH_CACHE_ENTRIES {
+            let Some(key) = self.outlined_order.pop_front() else {
+                break;
+            };
+            if let Some(Some(_)) = self.outlined.remove(&key) {
+                sprite_atlas.remove(&crate::AtlasKey::OutlinedGlyph(key));
+            }
+        }
+    }
+
+    fn resolve_outlined_glyph(
+        &mut self,
+        params: crate::OutlinedGlyphParams,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &Arc<dyn PlatformAtlas>,
+    ) -> Result<Option<(Point<DevicePixels>, AtlasTile)>> {
+        if let Some(&entry) = self.outlined.get(&params) {
+            return Ok(entry);
+        }
+
+        let mut origin = None;
+        let tile = sprite_atlas.get_or_insert_with(
+            crate::AtlasKey::OutlinedGlyph(params.clone()),
+            &mut || match text_system.outlined_glyph_tile(&params)? {
+                Some((raster_origin, size, bytes)) => {
+                    origin = Some(raster_origin);
+                    Ok(Some((size, bytes)))
+                }
+                None => Ok(None),
+            },
+        )?;
+        let entry = match tile {
+            Some(tile) => {
+                let raster_origin = match origin {
+                    Some(raster_origin) => raster_origin,
+                    None => match text_system.outlined_glyph_tile(&params)? {
+                        Some((raster_origin, _, _)) => raster_origin,
+                        None => return Ok(None),
+                    },
+                };
+                Some((raster_origin, tile))
+            }
+            None => None,
+        };
+        self.outlined.insert(params.clone(), entry);
+        self.outlined_order.push_back(params);
+        Ok(entry)
     }
 
     fn resolve_glyph(
@@ -4494,6 +4558,7 @@ impl Window {
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
             }
+            self.glyph_cache.trim_outlined(&self.sprite_atlas);
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
             {
@@ -5145,14 +5210,24 @@ impl Window {
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
         let start = self.paint_index();
+        let scene_map = self.next_frame.scene.replay_mapped(
+            range.start.scene_index..range.end.scene_index,
+            &self.rendered_frame.scene,
+        );
+        let dropped_regions = self.reuse_regions(&range, start.scene_index, &scene_map);
         self.rendered_frame.rebase_views(
             range.start.accessed_element_states_index..range.end.accessed_element_states_index,
             |state| {
-                state.paint_range.start.rebase(&range.start, &start);
-                state.paint_range.end.rebase(&range.start, &start);
+                state
+                    .paint_range
+                    .start
+                    .rebase(&range.start, &start, &scene_map, &dropped_regions);
+                state
+                    .paint_range
+                    .end
+                    .rebase(&range.start, &start, &scene_map, &dropped_regions);
             },
         );
-        self.reuse_regions(&range);
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -5192,10 +5267,6 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-        self.next_frame.scene.replay(
-            range.start.scene_index..range.end.scene_index,
-            &self.rendered_frame.scene,
-        );
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
@@ -6144,22 +6215,14 @@ impl Window {
             opacity,
             fill_dilation,
         )?;
-        let cached_origin = text_system.outlined_glyph_origin(&params);
-        if cached_origin == Some(None) {
-            return Ok(());
-        }
-        let Some(tile) = self
-            .sprite_atlas
-            .get_or_insert_with(crate::AtlasKey::OutlinedGlyph(params.clone()), &mut || {
-                text_system.outlined_glyph_tile(&params)
-            })?
+        let Some((raster_origin, tile)) = self.glyph_cache.resolve_outlined_glyph(
+            params,
+            &self.text_system,
+            &self.sprite_atlas,
+        )?
         else {
             return Ok(());
         };
-        let raster_origin = cached_origin
-            .or_else(|| text_system.outlined_glyph_origin(&params))
-            .flatten()
-            .expect("outlined glyph tile has a raster origin");
         let bounds = Bounds::new(
             integer_origin + raster_origin.map(Into::into),
             tile.bounds.size.map(Into::into),

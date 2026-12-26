@@ -129,17 +129,10 @@ impl GlyphMask {
 }
 
 impl TextSystem {
-    pub(crate) fn outlined_glyph_origin(
-        &self,
-        params: &OutlinedGlyphParams,
-    ) -> Option<Option<Point<DevicePixels>>> {
-        self.outlined_glyph_origins.read().get(params).copied()
-    }
-
     pub(crate) fn outlined_glyph_tile(
         &self,
         params: &OutlinedGlyphParams,
-    ) -> Result<Option<(Size<DevicePixels>, Cow<'static, [u8]>)>> {
+    ) -> Result<Option<(Point<DevicePixels>, Size<DevicePixels>, Cow<'static, [u8]>)>> {
         let subpixel = params.glyph.subpixel_rendering;
         let bytes_per_pixel = if subpixel { 4 } else { 1 };
         let mut glyphs = FxHashMap::default();
@@ -175,9 +168,6 @@ impl TextSystem {
         }
 
         let Some(bounds) = bounds else {
-            self.outlined_glyph_origins
-                .write()
-                .insert(params.clone(), None);
             return Ok(None);
         };
         let coverage = self.platform_text_system.glyph_outline_coverage(subpixel);
@@ -233,9 +223,6 @@ impl TextSystem {
                 }
             })
             .collect();
-        self.outlined_glyph_origins
-            .write()
-            .insert(params.clone(), Some(bounds.origin));
-        Ok(Some((bounds.size, Cow::Owned(bytes))))
+        Ok(Some((bounds.origin, bounds.size, Cow::Owned(bytes))))
     }
 }
