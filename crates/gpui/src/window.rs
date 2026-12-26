@@ -1586,8 +1586,12 @@ impl WindowGlyphCache {
         self.outlined_order.clear();
     }
 
+    fn needs_outline_trim(&self) -> bool {
+        self.outlined.len() > MAX_OUTLINED_GLYPH_CACHE_ENTRIES
+    }
+
     fn trim_outlined(&mut self, sprite_atlas: &Arc<dyn PlatformAtlas>) {
-        while self.outlined.len() > MAX_OUTLINED_GLYPH_CACHE_ENTRIES {
+        while self.needs_outline_trim() {
             let Some(key) = self.outlined_order.pop_front() else {
                 break;
             };
@@ -4558,7 +4562,14 @@ impl Window {
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
             }
-            self.glyph_cache.trim_outlined(&self.sprite_atlas);
+            if self.glyph_cache.needs_outline_trim() {
+                self.glyph_cache.trim_outlined(&self.sprite_atlas);
+                // Our removals invalidate retained sprites, but the remaining cache
+                // entries still own live tiles. Consume the flag before the next frame.
+                if self.sprite_atlas.take_glyphs_invalidated() {
+                    self.refreshing = true;
+                }
+            }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
             {
@@ -12625,6 +12636,16 @@ mod tests {
             window.refresh();
         });
         cx.update(|_, cx| assert_eq!(layer.read(cx).renders, 2));
+
+        // A region-only update must repaint the rest of the scene if glyphs were evicted.
+        cx.update(|window, _| {
+            seed_outlines(
+                window,
+                0..super::MAX_OUTLINED_GLYPH_CACHE_ENTRIES as u32 + 1,
+            );
+            assert!(window.repaint_region(layer.entity_id()));
+        });
+        cx.update(|_, cx| assert_eq!(layer.read(cx).renders, 3));
     }
 
     #[gpui::test]
@@ -13160,6 +13181,89 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
         drop(image);
+    }
+
+    // Seed one-pixel tiles because the test platform has no font rasterizer.
+    fn seed_outlines(window: &mut Window, ids: std::ops::Range<u32>) {
+        for id in ids {
+            let key = crate::OutlinedGlyphParams::new(
+                RenderGlyphParams {
+                    font_id: FontId(0),
+                    glyph_id: GlyphId(id),
+                    font_size: px(14.),
+                    subpixel_variant: Point::default(),
+                    scale_factor: window.scale_factor(),
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                },
+                Point::default(),
+                Point::default(),
+                px(1.),
+                255,
+                0,
+            )
+            .unwrap();
+            let tile = window
+                .sprite_atlas
+                .get_or_insert_with(AtlasKey::OutlinedGlyph(key.clone()), &mut || {
+                    Ok(Some((
+                        size(DevicePixels(1), DevicePixels(1)),
+                        Cow::Owned(vec![255]),
+                    )))
+                })
+                .unwrap()
+                .unwrap();
+            window.glyph_cache.outlined_order.push_back(key.clone());
+            window
+                .glyph_cache
+                .outlined
+                .insert(key, Some((Point::default(), tile)));
+        }
+    }
+
+    #[gpui::test]
+    fn outline_eviction_repaints_cached_children(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view(|_, cx| AtlasTestView {
+            image: None,
+            frame_index: Rc::default(),
+            cached_child: Some(cx.new(|_| CachedImageChild {
+                image: None,
+                render_count: renders.clone(),
+            })),
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(renders.get(), 1);
+            seed_outlines(
+                window,
+                0..super::MAX_OUTLINED_GLYPH_CACHE_ENTRIES as u32 + 1,
+            );
+            window.draw(cx).clear(cx);
+            assert_eq!(renders.get(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn outline_eviction_tracks_survivors_across_frames(cx: &mut TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: None,
+            frame_index: Rc::default(),
+            cached_child: None,
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let limit = super::MAX_OUTLINED_GLYPH_CACHE_ENTRIES as u32;
+            seed_outlines(window, 0..limit + 1);
+            let second = AtlasKey::OutlinedGlyph(window.glyph_cache.outlined_order[1].clone());
+            window.draw(cx).clear(cx);
+            assert!(window.has_atlas_key(&second));
+            window.draw(cx).clear(cx);
+            seed_outlines(window, limit + 1..limit + 2);
+            window.draw(cx).clear(cx);
+            assert!(!window.has_atlas_key(&second));
+        });
     }
 
     #[gpui::test]

@@ -167,11 +167,8 @@ impl Window {
                 continue;
             }
             let mut region = region.clone();
-            region.operation = map.map(
-                region.operation,
-                range.start.scene_index,
-                start_scene_index,
-            );
+            region.operation =
+                map.map(region.operation, range.start.scene_index, start_scene_index);
             self.next_frame.regions.push(region);
         }
         dropped
@@ -180,6 +177,8 @@ impl Window {
     pub(super) fn draw_regions(&mut self, cx: &mut App) -> bool {
         if self.dirty_regions.is_empty()
             || self.refreshing
+            // Eviction can invalidate tiles outside the dirty regions.
+            || self.glyph_cache.needs_outline_trim()
             || cx.mode.skip_drawing()
             || self.scale_factor != self.last_atlas_scale_factor
             || self.is_inspector_picking(cx)
@@ -195,7 +194,6 @@ impl Window {
             self.refreshing = true;
             return false;
         }
-        self.glyph_cache.trim_outlined(&self.sprite_atlas);
         self.invalidator.set_phase(DrawPhase::Paint);
         let mut regions = mem::take(&mut self.rendered_frame.regions);
         let mut text = self
