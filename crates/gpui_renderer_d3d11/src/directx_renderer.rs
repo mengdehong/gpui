@@ -522,9 +522,8 @@ impl D3D11Renderer {
         let now = std::time::Instant::now();
         if !self.hdr_failed && now >= self.next_display_check {
             self.next_display_check = now + std::time::Duration::from_secs(1);
-            self.atlas
-                .hdr
-                .store(self.display_supports_hdr(), Ordering::Relaxed);
+            let supports_hdr = self.display_supports_hdr();
+            self.atlas.hdr.store(supports_hdr, Ordering::Relaxed);
         }
         let hdr = self.atlas.hdr.load(Ordering::Relaxed)
             && (scene.surfaces.iter().any(|surface| {
@@ -534,7 +533,7 @@ impl D3D11Renderer {
                     .is_some_and(|frame| frame.video_range() != video_frame::VideoRange::Sdr)
             }) || self.atlas.needs_hdr(&scene.polychrome_sprites));
         if let Err(error) = self.resize_output(self.width, self.height, hdr) {
-            self.invalidate_devices = true;
+            self.invalidate_devices.store(true, Ordering::Release);
             return Err(error);
         }
         let result = self
@@ -824,8 +823,8 @@ impl D3D11Renderer {
         )
     }
 
-    fn display_supports_hdr(&self) -> bool {
-        let Some(devices) = &self.devices else {
+    fn display_supports_hdr(&mut self) -> bool {
+        let Some(devices) = &mut self.devices else {
             return false;
         };
         let hwnd = match self.target {
@@ -833,24 +832,32 @@ impl D3D11Renderer {
             #[cfg(any(test, feature = "headless-renderer"))]
             RenderTargetKind::Offscreen => return false,
         };
+        // SAFETY: The window target owns a live HWND throughout this draw.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let factory = if unsafe { devices.dxgi_factory.IsCurrent().as_bool() } {
-            devices.dxgi_factory.clone()
-        } else {
-            unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }
-                .unwrap_or_else(|_| devices.dxgi_factory.clone())
-        };
+        let factory = &mut devices.dxgi_factory;
+        // SAFETY: The renderer retains the factory while querying its adapter snapshot.
+        if !unsafe { factory.IsCurrent().as_bool() } {
+            // SAFETY: Zero selects default flags and the binding requests IDXGIFactory6.
+            if let Ok(current) =
+                unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+            {
+                *factory = current;
+            }
+        }
         for adapter_index in 0.. {
+            // SAFETY: The factory is live and reports out-of-range indices as errors.
             let Ok(adapter) = (unsafe { factory.EnumAdapters(adapter_index) }) else {
                 break;
             };
             for index in 0.. {
+                // SAFETY: The adapter is retained until enumeration finishes.
                 let Ok(output) = (unsafe { adapter.EnumOutputs(index) }) else {
                     break;
                 };
                 let Ok(output) = output.cast::<IDXGIOutput6>() else {
                     continue;
                 };
+                // SAFETY: Query the live IDXGIOutput6 returned by the cast above.
                 if let Ok(desc) = unsafe { output.GetDesc1() }
                     && desc.Monitor == monitor
                 {
@@ -917,18 +924,13 @@ impl D3D11Renderer {
                     self.atlas.hdr.store(false, Ordering::Relaxed);
                 }
                 resize(RENDER_TARGET_FORMAT).context("Failed to resize SDR swap chain")?;
-                if was_hdr
-                    && let Ok(swap) = swap_chain.cast::<IDXGISwapChain3>()
-                {
+                if was_hdr && let Ok(swap) = swap_chain.cast::<IDXGISwapChain3>() {
+                    // SAFETY: The resized swap chain is live and support is checked before setting SDR.
                     unsafe {
                         let space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-                        if swap
-                            .CheckColorSpaceSupport(space)
-                            .is_ok_and(|flags| {
-                                flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32
-                                    != 0
-                            })
-                        {
+                        if swap.CheckColorSpaceSupport(space).is_ok_and(|flags| {
+                            flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0
+                        }) {
                             swap.SetColorSpace1(space).log_err();
                         }
                     }

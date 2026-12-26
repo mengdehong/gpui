@@ -412,10 +412,12 @@ impl WindowsWindowInner {
     fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
         self.state.mouse_tracking.set(false);
         // WM_MOUSELEAVE is sent when the mouse moves between the client and non-client area.
-        // GPUI handles input in both, so it shouldn't count as leaving the window.
+        // With a custom title bar GPUI handles both areas, so this shouldn't count as leaving the window.
         if self.hide_title_bar.get() {
             let mut cursor = POINT::default();
+            // SAFETY: The stack point is writable for the duration of the call.
             if unsafe { GetCursorPos(&mut cursor) }.is_ok()
+                // SAFETY: GetCursorPos initialized the screen coordinates above.
                 && unsafe { WindowFromPoint(cursor) } == handle
             {
                 return Some(0);
