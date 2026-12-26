@@ -249,8 +249,8 @@ fn single_plane_dmabuf_importable(
     format: vk::Format,
     modifier: u64,
 ) -> bool {
-    let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
-        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    let required =
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
     drm_modifier_properties(raw, physical, format)
         .into_iter()
         .any(|entry| {
@@ -258,7 +258,13 @@ fn single_plane_dmabuf_importable(
                 && entry.drm_format_modifier_plane_count == 1
                 && entry.drm_format_modifier_tiling_features.contains(required)
         })
-        && dmabuf_importable(raw, physical, format, modifier, vk::ImageCreateFlags::empty())
+        && dmabuf_importable(
+            raw,
+            physical,
+            format,
+            modifier,
+            vk::ImageCreateFlags::empty(),
+        )
 }
 
 const OPAQUE_IMAGE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
@@ -276,6 +282,7 @@ fn find_memory_type_index(
     if type_bits == 0 {
         return None;
     }
+    // SAFETY: The importing device retains the instance that enumerated this physical device.
     let props = unsafe { raw.get_physical_device_memory_properties(physical) };
     let count = usize::min(props.memory_type_count as usize, props.memory_types.len());
     for i in 0..count {
@@ -1370,12 +1377,9 @@ impl VulkanDevice {
         };
         let requirements = unsafe { self.raw.get_image_memory_requirements(image) };
         let alloc_size = allocation_size.max(requirements.size);
-        let memory_type_index = find_memory_type_index(
-            &self.instance,
-            self.physical,
-            requirements.memory_type_bits,
-        )
-        .context("OPAQUE_FD 与当前 Vulkan 设备的内存类型不匹配")?;
+        let memory_type_index =
+            find_memory_type_index(&self.instance, self.physical, requirements.memory_type_bits)
+                .context("OPAQUE_FD 与当前 Vulkan 设备的内存类型不匹配")?;
         let fd = source_fd.try_clone().context("复制 OPAQUE_FD 文件描述符")?;
 
         let mut import = vk::ImportMemoryFdInfoKHR::default()
