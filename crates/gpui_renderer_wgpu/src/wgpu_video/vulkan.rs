@@ -243,6 +243,53 @@ fn format_has_any_sampled_dmabuf(
         })
 }
 
+fn single_plane_dmabuf_importable(
+    raw: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    format: vk::Format,
+    modifier: u64,
+) -> bool {
+    let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    drm_modifier_properties(raw, physical, format)
+        .into_iter()
+        .any(|entry| {
+            entry.drm_format_modifier == modifier
+                && entry.drm_format_modifier_plane_count == 1
+                && entry.drm_format_modifier_tiling_features.contains(required)
+        })
+        && dmabuf_importable(raw, physical, format, modifier, vk::ImageCreateFlags::empty())
+}
+
+const OPAQUE_IMAGE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
+        | vk::ImageUsageFlags::SAMPLED.as_raw(),
+);
+
+fn find_memory_type_index(
+    raw: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    type_bits: u32,
+) -> Option<u32> {
+    if type_bits == 0 {
+        return None;
+    }
+    let props = unsafe { raw.get_physical_device_memory_properties(physical) };
+    let count = usize::min(props.memory_type_count as usize, props.memory_types.len());
+    for i in 0..count {
+        if (type_bits & (1u32 << i)) != 0
+            && props.memory_types[i]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            return Some(i as u32);
+        }
+    }
+    Some(type_bits.trailing_zeros())
+}
+
 fn format_supports_opaque_sampled(
     raw: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -254,7 +301,7 @@ fn format_supports_opaque_sampled(
         .format(format)
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::SAMPLED)
+        .usage(OPAQUE_IMAGE_USAGE)
         .push_next(&mut external_info);
     let mut external_props = vk::ExternalImageFormatProperties::default();
     let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
@@ -938,12 +985,11 @@ impl VulkanVideo {
                 "DMA-BUF 平面行跨度小于宽度"
             );
             ensure!(
-                dmabuf_importable(
+                single_plane_dmabuf_importable(
                     &self.device.instance,
                     self.device.physical,
                     vk_fmt,
                     obj.modifier,
-                    vk::ImageCreateFlags::empty(),
                 ),
                 "设备不支持导入该分平面 DMA-BUF"
             );
@@ -1037,12 +1083,11 @@ impl VulkanVideo {
                     .context("DMA-BUF 视频范围溢出")?;
                 ensure!(allocation_size >= visible_size, "DMA-BUF 小于视频画面范围");
                 ensure!(
-                    dmabuf_importable(
+                    single_plane_dmabuf_importable(
                         &self.device.instance,
                         self.device.physical,
                         vk_format,
                         modifier,
-                        vk::ImageCreateFlags::empty(),
                     ),
                     "Vulkan 设备不支持采样导入该 DMA-BUF 格式与布局"
                 );
@@ -1311,7 +1356,7 @@ impl VulkanDevice {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED)
+            .usage(OPAQUE_IMAGE_USAGE)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .push_next(&mut external_info);
@@ -1325,19 +1370,13 @@ impl VulkanDevice {
         };
         let requirements = unsafe { self.raw.get_image_memory_requirements(image) };
         let alloc_size = allocation_size.max(requirements.size);
+        let memory_type_index = find_memory_type_index(
+            &self.instance,
+            self.physical,
+            requirements.memory_type_bits,
+        )
+        .context("OPAQUE_FD 与当前 Vulkan 设备的内存类型不匹配")?;
         let fd = source_fd.try_clone().context("复制 OPAQUE_FD 文件描述符")?;
-        let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
-        let types = match unsafe {
-            self.external_memory.get_memory_fd_properties(
-                MEMORY_OPAQUE_FD,
-                fd.as_raw_fd(),
-                &mut fd_properties,
-            )
-        } {
-            Ok(()) => requirements.memory_type_bits & fd_properties.memory_type_bits,
-            Err(_) => requirements.memory_type_bits,
-        };
-        ensure!(types != 0, "OPAQUE_FD 与当前 Vulkan 设备的内存类型不匹配");
 
         let mut import = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(MEMORY_OPAQUE_FD)
@@ -1345,7 +1384,7 @@ impl VulkanDevice {
         let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
         let mut alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(alloc_size)
-            .memory_type_index(types.trailing_zeros())
+            .memory_type_index(memory_type_index)
             .push_next(&mut import);
         if dedicated {
             alloc_info = alloc_info.push_next(&mut dedicated_info);

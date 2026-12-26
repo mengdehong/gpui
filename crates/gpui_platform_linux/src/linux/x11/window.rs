@@ -1891,13 +1891,15 @@ impl PlatformWindow for X11Window {
             }
 
             inner.force_render_after_recovery = true;
+            self.0.frames.schedule();
             return;
         }
 
-        renderer.draw(scene);
+        let drew = renderer.draw(scene);
 
-        if renderer.needs_redraw() {
+        if !drew || renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
+            self.0.frames.schedule();
         }
     }
 
