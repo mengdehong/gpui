@@ -75,6 +75,31 @@ pub struct Scene {
     raster_checked: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct ReplayMap {
+    expanded: SmallVec<[(usize, usize); 0]>,
+}
+
+impl ReplayMap {
+    pub(crate) fn map(&self, old: usize, old_start: usize, new_start: usize) -> usize {
+        let mut delta: isize = 0;
+        for &(op, new_len) in &self.expanded {
+            if op < old {
+                delta += new_len as isize - 1;
+            } else {
+                break;
+            }
+        }
+        (new_start as isize + (old - old_start) as isize + delta) as usize
+    }
+
+    pub(crate) fn was_expanded(&self, old_op: usize) -> bool {
+        self.expanded
+            .binary_search_by_key(&old_op, |&(op, _)| op)
+            .is_ok()
+    }
+}
+
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
@@ -531,6 +556,12 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        let _ = self.replay_mapped(range, prev_scene);
+    }
+
+    pub(crate) fn replay_mapped(&mut self, range: Range<usize>, prev_scene: &Scene) -> ReplayMap {
+        let mut map = ReplayMap::default();
+        let mut index = range.start;
         let mut operations = &prev_scene.paint_operations[range];
         self.paint_operations.reserve(operations.len());
         while let [operation, rest @ ..] = operations {
@@ -550,26 +581,37 @@ impl Scene {
                         self.insert_primitive(primitive.clone());
                     }
                     operations = rest;
+                    index += 1;
                 }
                 PaintOperation::Region { scene, bounds, .. } => {
-                    self.insert_region(scene.clone(), *bounds);
+                    let before = self.len();
+                    if !self.insert_region(scene.clone(), *bounds) {
+                        map.expanded.push((index, self.len() - before));
+                    }
                     operations = rest;
+                    index += 1;
                 }
                 PaintOperation::StartLayer(_) => {
-                    match self.try_replay_flat_layer(operations, prev_scene) {
-                        Some(consumed) => operations = &operations[consumed..],
+                    match self.try_replay_flat_layer(index, operations, prev_scene) {
+                        Some(consumed) => {
+                            operations = &operations[consumed..];
+                            index += consumed;
+                        }
                         None => {
                             self.push_layer();
                             operations = rest;
+                            index += 1;
                         }
                     }
                 }
                 PaintOperation::EndLayer => {
                     self.pop_layer();
                     operations = rest;
+                    index += 1;
                 }
             }
         }
+        map
     }
 
     /// Replays a layer without nested layers in one insertion when it is at
@@ -578,6 +620,7 @@ impl Scene {
     /// `operations` starts at the layer's `StartLayer`.
     fn try_replay_flat_layer(
         &mut self,
+        first: usize,
         operations: &[PaintOperation],
         prev_scene: &Scene,
     ) -> Option<usize> {
@@ -611,7 +654,6 @@ impl Scene {
             }
         }
         let consumed = end + 2;
-        let first = prev_scene.len() - operations.len();
         for &index in &prev_scene.video_operations {
             if (first..first + consumed).contains(&index) {
                 self.video_operations.push(self.len() + (index - first));

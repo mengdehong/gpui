@@ -1666,50 +1666,69 @@ impl MetalRenderer {
                     Ok(textures) => surface_textures.extend(textures),
                     Err(error) => {
                         frame.reject_import(|| format!("{error:#}"));
-                        return Err(error);
+                        continue;
                     }
                 }
                 continue;
             }
-            command_encoder.setRenderPipelineState(&self.pipelines().surfaces_pipeline_state);
-            anyhow::ensure!(
-                pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                "unsupported surface pixel format: {pixel_format:#x}"
-            );
-
-            let plane_texture = |plane, format| -> Result<CFRetained<CVMetalTexture>> {
-                let width = CVPixelBufferGetWidthOfPlane(image_buffer, plane);
-                let height = CVPixelBufferGetHeightOfPlane(image_buffer, plane);
-                let mut texture = ptr::null_mut();
-                // SAFETY: The buffer has two planes matching these formats and dimensions, and the output pointer is writable.
-                let status = unsafe {
-                    CVMetalTextureCache::create_texture_from_image(
-                        None,
-                        &cache,
-                        image_buffer,
-                        None,
-                        format,
-                        width,
-                        height,
-                        plane,
-                        ptr::NonNull::from(&mut texture),
-                    )
-                };
+            let imported = (|| -> Result<(
+                CFRetained<CVMetalTexture>,
+                CFRetained<CVMetalTexture>,
+                Retained<ProtocolObject<dyn MTLTexture>>,
+                Retained<ProtocolObject<dyn MTLTexture>>,
+            )> {
                 anyhow::ensure!(
-                    status == kCVReturnSuccess,
-                    "creating CoreVideo Metal texture for plane {plane}: status {status}"
+                    pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    "unsupported surface pixel format: {pixel_format:#x}"
                 );
-                let texture =
-                    ptr::NonNull::new(texture).context("retrieving CoreVideo Metal texture")?;
-                // SAFETY: The successful create call transfers ownership of this non-null texture.
-                Ok(unsafe { CFRetained::from_raw(texture) })
+
+                let plane_texture = |plane, format| -> Result<CFRetained<CVMetalTexture>> {
+                    let width = CVPixelBufferGetWidthOfPlane(image_buffer, plane);
+                    let height = CVPixelBufferGetHeightOfPlane(image_buffer, plane);
+                    let mut texture = ptr::null_mut();
+                    // SAFETY: The buffer has two planes matching these formats and dimensions, and the output pointer is writable.
+                    let status = unsafe {
+                        CVMetalTextureCache::create_texture_from_image(
+                            None,
+                            &cache,
+                            image_buffer,
+                            None,
+                            format,
+                            width,
+                            height,
+                            plane,
+                            ptr::NonNull::from(&mut texture),
+                        )
+                    };
+                    anyhow::ensure!(
+                        status == kCVReturnSuccess,
+                        "creating CoreVideo Metal texture for plane {plane}: status {status}"
+                    );
+                    let texture =
+                        ptr::NonNull::new(texture).context("retrieving CoreVideo Metal texture")?;
+                    // SAFETY: The successful create call transfers ownership of this non-null texture.
+                    Ok(unsafe { CFRetained::from_raw(texture) })
+                };
+                let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
+                let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
+                let y_metal_texture =
+                    CVMetalTextureGetTexture(&y_texture).context("retrieving luma Metal texture")?;
+                let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
+                    .context("retrieving chroma Metal texture")?;
+                Ok((y_texture, cb_cr_texture, y_metal_texture, cb_cr_metal_texture))
+            })();
+            let (y_texture, cb_cr_texture, y_metal_texture, cb_cr_metal_texture) = match imported {
+                Ok(textures) => textures,
+                Err(error) => {
+                    #[cfg(target_os = "macos")]
+                    if let Some(frame) = &surface.video_frame {
+                        frame.reject_import(|| format!("{error:#}"));
+                        continue;
+                    }
+                    return Err(error);
+                }
             };
-            let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
-            let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
-            let y_metal_texture =
-                CVMetalTextureGetTexture(&y_texture).context("retrieving luma Metal texture")?;
-            let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
-                .context("retrieving chroma Metal texture")?;
+            command_encoder.setRenderPipelineState(&self.pipelines().surfaces_pipeline_state);
 
             // SAFETY: The size is copied from a live value, and both planes match their shader texture slots.
             // The frame completion handler retains the CoreVideo wrappers until GPU reads finish.
@@ -1895,7 +1914,7 @@ impl MetalRenderer {
         descriptor.setTextureType(MTLTextureType::Type3D);
         descriptor.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
         descriptor.setUsage(MTLTextureUsage::ShaderRead);
-        descriptor.setStorageMode(if self.is_unified_memory {
+        descriptor.setStorageMode(if self.is_apple_gpu {
             MTLStorageMode::Shared
         } else {
             MTLStorageMode::Managed

@@ -74,6 +74,14 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: Preserve video updates and region indices when replaying cached views. ([#5](https://github.com/mengdehong/gpui/pull/5))
+- gpui: Evict old outlined glyphs between frames and repaint cached views that may reference them. ([#5](https://github.com/mengdehong/gpui/pull/5))
+- gpui_platform_apple: Enable CoreVideo on Intel Macs and keep drawing after a video import fails. ([#5](https://github.com/mengdehong/gpui/pull/5))
+- gpui_platform_macos: Keep the cursor hidden until the pointer moves. ([#5](https://github.com/mengdehong/gpui/pull/5))
+- gpui_platform_linux: Schedule another X11 frame after a failed draw. ([#5](https://github.com/mengdehong/gpui/pull/5))
+- gpui_renderer_wgpu: Validate Vulkan video imports and avoid applying HDR output conversion twice to opaque rectangles. ([#5](https://github.com/mengdehong/gpui/pull/5))
+- gpui_renderer_d3d11: Recover from failed resizes and detect HDR displays across adapters. ([#5](https://github.com/mengdehong/gpui/pull/5))
+- gpui_platform_windows: Restore native title bar cursor handling. ([#5](https://github.com/mengdehong/gpui/pull/5))
 - gpui_renderer_wgpu: Prefer color emoji for emoji presentation on the Cosmic Text backend, including fallback fonts without Latin glyphs.
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))

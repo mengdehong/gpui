@@ -55,8 +55,9 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+                DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
                 IDXGISwapChain1,
             },
@@ -521,9 +522,8 @@ impl D3D11Renderer {
         let now = std::time::Instant::now();
         if !self.hdr_failed && now >= self.next_display_check {
             self.next_display_check = now + std::time::Duration::from_secs(1);
-            self.atlas
-                .hdr
-                .store(self.display_supports_hdr(), Ordering::Relaxed);
+            let supports_hdr = self.display_supports_hdr();
+            self.atlas.hdr.store(supports_hdr, Ordering::Relaxed);
         }
         let hdr = self.atlas.hdr.load(Ordering::Relaxed)
             && (scene.surfaces.iter().any(|surface| {
@@ -532,7 +532,10 @@ impl D3D11Renderer {
                     .as_ref()
                     .is_some_and(|frame| frame.video_range() != video_frame::VideoRange::Sdr)
             }) || self.atlas.needs_hdr(&scene.polychrome_sprites));
-        self.resize_output(self.width, self.height, hdr)?;
+        if let Err(error) = self.resize_output(self.width, self.height, hdr) {
+            self.invalidate_devices.store(true, Ordering::Release);
+            return Err(error);
+        }
         let result = self
             .render(scene, clear_color(background_appearance))
             .and_then(|()| self.present());
@@ -820,8 +823,8 @@ impl D3D11Renderer {
         )
     }
 
-    fn display_supports_hdr(&self) -> bool {
-        let Some(devices) = &self.devices else {
+    fn display_supports_hdr(&mut self) -> bool {
+        let Some(devices) = &mut self.devices else {
             return false;
         };
         let hwnd = match self.target {
@@ -829,18 +832,37 @@ impl D3D11Renderer {
             #[cfg(any(test, feature = "headless-renderer"))]
             RenderTargetKind::Offscreen => return false,
         };
+        // SAFETY: The window target owns a live HWND throughout this draw.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        for index in 0.. {
-            let Ok(output) = (unsafe { devices.adapter.EnumOutputs(index) }) else {
+        let factory = &mut devices.dxgi_factory;
+        // SAFETY: The renderer retains the factory while querying its adapter snapshot.
+        if !unsafe { factory.IsCurrent().as_bool() } {
+            // SAFETY: Zero selects default flags and the binding requests IDXGIFactory6.
+            if let Ok(current) =
+                unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+            {
+                *factory = current;
+            }
+        }
+        for adapter_index in 0.. {
+            // SAFETY: The factory is live and reports out-of-range indices as errors.
+            let Ok(adapter) = (unsafe { factory.EnumAdapters(adapter_index) }) else {
                 break;
             };
-            let Ok(output) = output.cast::<IDXGIOutput6>() else {
-                continue;
-            };
-            if let Ok(desc) = unsafe { output.GetDesc1() }
-                && desc.Monitor == monitor
-            {
-                return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            for index in 0.. {
+                // SAFETY: The adapter is retained until enumeration finishes.
+                let Ok(output) = (unsafe { adapter.EnumOutputs(index) }) else {
+                    break;
+                };
+                let Ok(output) = output.cast::<IDXGIOutput6>() else {
+                    continue;
+                };
+                // SAFETY: Query the live IDXGIOutput6 returned by the cast above.
+                if let Ok(desc) = unsafe { output.GetDesc1() }
+                    && desc.Monitor == monitor
+                {
+                    return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                }
             }
         }
         false
@@ -849,7 +871,10 @@ impl D3D11Renderer {
     fn resize_output(&mut self, width: u32, height: u32, hdr: bool) -> Result<()> {
         if self.width == width
             && self.height == height
-            && self.resources.as_ref().is_some_and(|r| r.hdr == hdr)
+            && self
+                .resources
+                .as_ref()
+                .is_some_and(|r| r.hdr == hdr && r.render_target_view.is_some())
         {
             return Ok(());
         }
@@ -869,6 +894,7 @@ impl D3D11Renderer {
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
         // But here we just return the error, because we are handling device lost scenarios elsewhere.
         if let Some(swap_chain) = &resources.swap_chain {
+            let was_hdr = resources.hdr;
             let resize = |format| unsafe {
                 swap_chain.ResizeBuffers(
                     BUFFER_COUNT as u32,
@@ -898,9 +924,15 @@ impl D3D11Renderer {
                     self.atlas.hdr.store(false, Ordering::Relaxed);
                 }
                 resize(RENDER_TARGET_FORMAT).context("Failed to resize SDR swap chain")?;
-                if let Ok(swap) = swap_chain.cast::<IDXGISwapChain3>() {
+                if was_hdr && let Ok(swap) = swap_chain.cast::<IDXGISwapChain3>() {
+                    // SAFETY: The resized swap chain is live and support is checked before setting SDR.
                     unsafe {
-                        swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)?;
+                        let space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+                        if swap.CheckColorSpaceSupport(space).is_ok_and(|flags| {
+                            flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0
+                        }) {
+                            swap.SetColorSpace1(space).log_err();
+                        }
                     }
                 }
             }

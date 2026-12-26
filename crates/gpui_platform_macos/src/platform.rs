@@ -1440,10 +1440,10 @@ impl Platform for MacPlatform {
 
     fn set_cursor_visibility(&self, visibility: gpui::CursorVisibility) {
         let visible = visibility == gpui::CursorVisibility::Visible;
-        let cursor_visible = self.0.lock().cursor_visible.clone();
-        if cursor_visible.swap(visible, Ordering::Relaxed) == visible {
-            return;
-        }
+        self.0
+            .lock()
+            .cursor_visible
+            .store(visible, Ordering::Relaxed);
         NSCursor::setHiddenUntilMouseMoves(!visible);
     }
 

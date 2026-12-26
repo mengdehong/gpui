@@ -118,11 +118,7 @@ struct MetalAtlasTextures {
 impl PlatformAtlas for MetalAtlas {
     #[cfg(target_os = "macos")]
     fn video_target(&self) -> Option<video_frame::Target> {
-        self.state
-            .lock()
-            .backend
-            .supports_shared_storage
-            .then_some(video_frame::Target::CoreVideo)
+        Some(video_frame::Target::CoreVideo)
     }
 
     fn get_or_insert_with<'a>(
@@ -912,6 +908,17 @@ mod tests {
             .filter(|slot| slot.is_some())
             .count();
         assert_eq!(live_polychrome_textures, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn video_target_is_available_without_shared_storage() {
+        let device = MTLCreateSystemDefaultDevice().expect("no Metal device available");
+        let atlas = MetalAtlas::new(device, false);
+        assert!(matches!(
+            atlas.video_target(),
+            Some(video_frame::Target::CoreVideo)
+        ));
     }
 
     fn create_atlas() -> MetalAtlas {

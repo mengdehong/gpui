@@ -1025,7 +1025,7 @@ fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
 @fragment
 fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
-    return vec4<f32>(output_rgb(input.color.rgb, 0u), input.color.a);
+    return input.color;
 }
 
 // --- shadows --- //

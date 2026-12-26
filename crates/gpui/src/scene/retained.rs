@@ -200,6 +200,69 @@ mod tests {
     }
 
     #[test]
+    fn replaying_a_partial_slice_preserves_flat_layer_video_operations() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        let layer_start = scene.len();
+        scene.push_layer();
+        scene.insert_video_sprite(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: tile(1),
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: bounds(0.),
+            content_mask: ContentMask { bounds: bounds(0.) },
+            corner_radii: Corners::default(),
+        });
+        scene.pop_layer();
+        let layer_end = scene.len();
+        scene.insert_primitive(quad(20.));
+        scene.insert_primitive(quad(40.));
+        scene.finish();
+
+        let mut replay = Scene::default();
+        replay.insert_primitive(quad(100.));
+        replay.replay(layer_start..layer_end, &scene);
+        replay.finish();
+
+        assert!(replay.has_video_tile(tile(1)));
+        replay.replace_video_tile(tile(1), tile(2));
+        assert!(!replay.has_video_tile(tile(1)));
+        assert!(replay.has_video_tile(tile(2)));
+
+        let mut second = Scene::default();
+        second.replay(0..replay.len(), &replay);
+        second.finish();
+        assert!(second.has_video_tile(tile(2)));
+    }
+
+    #[test]
+    fn replay_mapped_tracks_inline_expanded_regions_inside_a_layer() {
+        let mut scene = Scene::default();
+        let region_op = scene.len();
+        assert!(scene.insert_region(Rc::new(Scene::default()), bounds(0.)));
+        let trailing_start = scene.len();
+        scene.insert_primitive(quad(10.));
+        let trailing_end = scene.len();
+        scene.finish();
+
+        let mut replay = Scene::default();
+        replay.push_layer();
+        let start = replay.len();
+        let map = replay.replay_mapped(0..scene.len(), &scene);
+        replay.pop_layer();
+        replay.finish();
+
+        assert!(map.was_expanded(region_op));
+        let mapped_start = map.map(trailing_start, 0, start);
+        let mapped_end = map.map(trailing_end, 0, start);
+        assert_eq!(mapped_start, start);
+        assert_eq!(mapped_end, start + 1);
+        assert!(mapped_end <= replay.len());
+    }
+
+    #[test]
     fn small_scenes_do_not_allocate_a_background() {
         let mut scene = Scene::default();
         scene.insert_primitive(quad(0.));

@@ -150,22 +150,35 @@ impl Window {
             || frame.tab_stops.paint_index() != start.tab_handle_index
     }
 
-    pub(super) fn reuse_regions(&mut self, range: &Range<PaintIndex>) {
-        let start = self.next_frame.scene.len();
-        self.next_frame.regions.extend(
-            self.rendered_frame.regions[range.start.regions_index..range.end.regions_index]
-                .iter()
-                .cloned()
-                .map(|mut region| {
-                    region.operation = start + (region.operation - range.start.scene_index);
-                    region
-                }),
-        );
+    pub(super) fn reuse_regions(
+        &mut self,
+        range: &Range<PaintIndex>,
+        start_scene_index: usize,
+        map: &crate::ReplayMap,
+    ) -> SmallVec<[usize; 0]> {
+        let mut dropped = SmallVec::new();
+        for (offset, region) in self.rendered_frame.regions
+            [range.start.regions_index..range.end.regions_index]
+            .iter()
+            .enumerate()
+        {
+            if map.was_expanded(region.operation) {
+                dropped.push(range.start.regions_index + offset);
+                continue;
+            }
+            let mut region = region.clone();
+            region.operation =
+                map.map(region.operation, range.start.scene_index, start_scene_index);
+            self.next_frame.regions.push(region);
+        }
+        dropped
     }
 
     pub(super) fn draw_regions(&mut self, cx: &mut App) -> bool {
         if self.dirty_regions.is_empty()
             || self.refreshing
+            // Eviction can invalidate tiles outside the dirty regions.
+            || self.glyph_cache.needs_outline_trim()
             || cx.mode.skip_drawing()
             || self.scale_factor != self.last_atlas_scale_factor
             || self.is_inspector_picking(cx)
