@@ -413,11 +413,13 @@ impl WindowsWindowInner {
         self.state.mouse_tracking.set(false);
         // WM_MOUSELEAVE is sent when the mouse moves between the client and non-client area.
         // GPUI handles input in both, so it shouldn't count as leaving the window.
-        let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&mut cursor) }.is_ok()
-            && unsafe { WindowFromPoint(cursor) } == handle
-        {
-            return Some(0);
+        if self.hide_title_bar.get() {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) }.is_ok()
+                && unsafe { WindowFromPoint(cursor) } == handle
+            {
+                return Some(0);
+            }
         }
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
@@ -1347,8 +1349,13 @@ impl WindowsWindowInner {
     }
 
     fn handle_set_cursor(&self, lparam: LPARAM) -> Option<isize> {
+        let hit_test = lparam.loword() as u32;
+        if !self.hide_title_bar.get() && hit_test != HTCLIENT {
+            self.state.resizing_cursor.set(false);
+            return None;
+        }
         let resizing = matches!(
-            lparam.loword() as u32,
+            hit_test,
             HTLEFT
                 | HTRIGHT
                 | HTTOP
