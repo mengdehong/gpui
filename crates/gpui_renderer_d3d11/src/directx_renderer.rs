@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, GpuSpecs, MonochromeSprite,
+    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
+    PrimitiveBatch, Quad, Scene, Shadow, Size, SubpixelSprite, TileId, Underline,
+    WindowBackgroundAppearance, point, quad_depth, quad_depth_scale, size,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -176,6 +177,7 @@ pub(crate) struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    surface_pipeline: PipelineState<PolychromeSprite>,
 }
 
 struct DirectXGlobalElements {
@@ -524,10 +526,22 @@ impl D3D11Renderer {
                 .store(self.display_supports_hdr(), Ordering::Relaxed);
         }
         let hdr = self.atlas.hdr.load(Ordering::Relaxed)
-            && self.atlas.needs_hdr(&scene.polychrome_sprites);
+            && (scene.surfaces.iter().any(|surface| {
+                surface
+                    .video_frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.video_range() != video_frame::VideoRange::Sdr)
+            }) || self.atlas.needs_hdr(&scene.polychrome_sprites));
         self.resize_output(self.width, self.height, hdr)?;
-        self.render(scene, clear_color(background_appearance))?;
-        self.present()
+        let result = self
+            .render(scene, clear_color(background_appearance))
+            .and_then(|()| self.present());
+        if result.is_err()
+            && let Some(devices) = &self.devices
+        {
+            unsafe { devices.device_context.Flush() };
+        }
+        result
     }
 
     /// Clear the render target to `clear_color` and encode every
@@ -639,7 +653,9 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => {
+                    self.draw_surfaces(&scene.surfaces[range.clone()], range.start)
+                }
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -681,8 +697,15 @@ impl D3D11Renderer {
             "render_to_image unavailable while recovering from a lost device"
         );
         self.resize_output(self.width, self.height, false)?;
-        self.render(scene, clear_color(background_appearance))?;
-        self.read_render_target()
+        let result = self
+            .render(scene, clear_color(background_appearance))
+            .and_then(|()| self.read_render_target());
+        if result.is_err()
+            && let Some(devices) = &self.devices
+        {
+            unsafe { devices.device_context.Flush() };
+        }
+        result
     }
 
     /// Copies the render target into a CPU-readable texture and returns it as RGBA.
@@ -979,6 +1002,19 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.surfaces.is_empty() {
+            let sprites: Vec<PolychromeSprite> = scene
+                .surfaces
+                .iter()
+                .map(surface_to_polychrome_sprite)
+                .collect();
+            self.pipelines.surface_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &sprites,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -1127,9 +1163,46 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
+    fn draw_surfaces(&mut self, surfaces: &[PaintSurface], start: usize) -> Result<()> {
         if surfaces.is_empty() {
             return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let batch_params_buffer = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        for (offset, surface) in surfaces.iter().enumerate() {
+            let Some(video_frame::SharedFrame::D3d11(frame)) = &surface.video_frame else {
+                continue;
+            };
+            let range_bits = match frame.presentation.range {
+                video_frame::VideoRange::Sdr => 0u32,
+                video_frame::VideoRange::Pq => 1u32,
+                video_frame::VideoRange::Expand => 2u32,
+            };
+            let video_flags = range_bits
+                | (u32::from(frame.presentation.sharpen) << 2)
+                | (u32::from(frame.mirrored) << 3);
+            let instance_index = (start + offset) as u32;
+            match frame.draw_with_srv(&devices.device, &devices.device_context, |srv| {
+                self.pipelines.surface_pipeline.draw_range_with_texture(
+                    &devices.device_context,
+                    &[Some(srv.clone())],
+                    batch_params_buffer,
+                    slice::from_ref(&self.globals.sampler),
+                    instance_index,
+                    video_flags,
+                    1,
+                )
+            }) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(error) => {
+                    frame.reject_import(|| format!("{error:#}"));
+                }
+            }
         }
         Ok(())
     }
@@ -1306,6 +1379,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let surface_pipeline = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::PolychromeSprite,
+            4,
+            create_blend_state(device)?,
+        )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1319,6 +1399,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surface_pipeline,
         })
     }
 }
@@ -1671,6 +1752,51 @@ fn clear_color(background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
     match background_appearance {
         WindowBackgroundAppearance::Opaque => [1.0f32; 4],
         _ => [0.0f32; 4],
+    }
+}
+
+fn surface_to_polychrome_sprite(surface: &PaintSurface) -> PolychromeSprite {
+    let ([tex_w, tex_h], mirrored) = match &surface.video_frame {
+        Some(video_frame::SharedFrame::D3d11(frame)) => (frame.size(), frame.mirrored),
+        None => ([1, 1], false),
+    };
+    let tex_w = tex_w.max(1) as i32;
+    let tex_h = tex_h.max(1) as i32;
+    let [u0, v0, u1, v1] = surface.uv_bounds;
+    let u0 = u0.clamp(0.0, 1.0);
+    let v0 = v0.clamp(0.0, 1.0);
+    let u1 = u1.clamp(u0, 1.0);
+    let v1 = v1.clamp(v0, 1.0);
+    let raw_x = if mirrored { 1.0 - u1 } else { u0 };
+    let origin_x = (raw_x * tex_w as f32).round().clamp(0.0, (tex_w - 1) as f32) as i32;
+    let origin_y = (v0 * tex_h as f32).round().clamp(0.0, (tex_h - 1) as f32) as i32;
+    let width = ((u1 - u0) * tex_w as f32)
+        .round()
+        .clamp(1.0, (tex_w - origin_x).max(1) as f32) as i32;
+    let height = ((v1 - v0) * tex_h as f32)
+        .round()
+        .clamp(1.0, (tex_h - origin_y).max(1) as f32) as i32;
+
+    PolychromeSprite {
+        order: surface.order,
+        pad: 0,
+        tile: AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds {
+                origin: point(DevicePixels(origin_x), DevicePixels(origin_y)),
+                size: size(DevicePixels(width), DevicePixels(height)),
+            },
+        },
+        grayscale: surface.grayscale.into(),
+        opacity: surface.opacity,
+        bounds: surface.bounds,
+        content_mask: surface.content_mask,
+        corner_radii: surface.corner_radii,
     }
 }
 

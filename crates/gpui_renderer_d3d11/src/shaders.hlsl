@@ -1441,7 +1441,11 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     PolychromeSprite sprite = poly_sprites[sprite_id];
     ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
     float4 device_position = to_device_position_impl(vertex.position);
-    float2 tile_position = to_tile_position(vertex.unit_vertex, sprite.tile);
+    float2 unit = vertex.unit_vertex;
+    if ((video_flags & 8u) != 0u) {
+        unit.x = 1.0 - unit.x;
+    }
+    float2 tile_position = to_tile_position(unit, sprite.tile);
 
     PolychromeSpriteFragmentInput output;
     output.position = device_position;

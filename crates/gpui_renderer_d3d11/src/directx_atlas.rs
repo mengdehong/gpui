@@ -169,55 +169,10 @@ impl PlatformAtlas for DirectXAtlas {
 
     fn get_or_insert_video_frame(
         &self,
-        key: AtlasKey,
-        frame: video_frame::SharedFrame,
+        _key: AtlasKey,
+        _frame: video_frame::SharedFrame,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        let video_frame::SharedFrame::D3d11(frame) = frame;
-        self.state
-            .lock()
-            .get_or_insert_with_backend(key, |backend, key| {
-                anyhow::ensure!(key.texture_kind() == AtlasTextureKind::Polychrome);
-                let [width, height] = frame.size();
-                let size = Size {
-                    width: DevicePixels(width.try_into()?),
-                    height: DevicePixels(height.try_into()?),
-                };
-                anyhow::ensure!(
-                    width != 0
-                        && height != 0
-                        && size.width <= MAX_ATLAS_SIZE.width
-                        && size.height <= MAX_ATLAS_SIZE.height
-                );
-                let tile = backend
-                    .push_texture(
-                        size,
-                        AtlasTextureKind::Polychrome,
-                        true,
-                        true,
-                        frame.presentation,
-                    )
-                    .and_then(|texture| texture.allocate(size))
-                    .ok_or_else(|| anyhow::anyhow!("failed to allocate video atlas tile"))?;
-                let copied = backend
-                    .texture(tile.texture_id)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("allocated video tile refers to a missing texture")
-                    })
-                    .and_then(|texture| {
-                        frame.copy_into(
-                            &backend.device,
-                            &backend.device_context,
-                            &texture.texture,
-                            [tile.bounds.origin.x.0 as u32, tile.bounds.origin.y.0 as u32],
-                        )?;
-                        Ok(())
-                    });
-                if let Err(error) = copied {
-                    backend.remove(tile);
-                    return Err(error);
-                }
-                Ok(Some(tile))
-            })
+        Ok(None)
     }
 }
 

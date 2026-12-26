@@ -6414,10 +6414,14 @@ impl Window {
             return Ok(());
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(frame) = data.video_frame() {
-            if !matches!(self.video_target(), Some(video_frame::Target::DmaBuf(_))) {
-                frame.reject_import(|| "Linux video output is unavailable".into());
+            #[cfg(target_os = "linux")]
+            let supported = matches!(self.video_target(), Some(video_frame::Target::DmaBuf(_)));
+            #[cfg(target_os = "windows")]
+            let supported = matches!(self.video_target(), Some(video_frame::Target::D3d11(_)));
+            if !supported {
+                frame.reject_import(|| "Video surface output is unavailable".into());
                 return Ok(());
             }
             let content_mask = self.snapped_content_mask();
@@ -6447,6 +6451,8 @@ impl Window {
                 uv_bounds,
                 corner_radii,
                 opacity,
+                #[cfg(target_os = "windows")]
+                grayscale,
                 video_frame: Some(frame.clone()),
             });
             return Ok(());
@@ -6614,7 +6620,7 @@ impl Window {
             scene.replace_video_surface(previous, next)
         };
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let changed = {
             let Some(previous) = previous.video_frame() else {
                 return Ok(false);
@@ -6622,7 +6628,7 @@ impl Window {
             scene.replace_video_surface(previous, next_frame)
         };
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let changed = {
             let key = |image: &RenderImage| {
                 RenderImageParams {
